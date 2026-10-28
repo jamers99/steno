@@ -2,7 +2,16 @@
 name: meeting
 description: "This skill should be used when the user types /meeting or says \"start a meeting\", \"listen to this meeting\", \"start listening\", \"I'm in a call\", \"record this conversation\", \"listen in\", or \"transcribe this\". Starts live transcription of a call or an in-person conversation so Claude can answer questions about it while it's happening. Accepts an optional mode (\"room\" for mic only) and title.\n"
 metadata:
-  version: "0.3.0"
+  version: "0.4.0"
+# Registered only once this skill runs, then active for the rest of that session: chats
+# that never use /meeting run nothing. Sends the hook input (for its session_id) to the
+# Live Meeting app, which replies with new transcript lines, or nothing when idle.
+hooks:
+  UserPromptSubmit:
+    - hooks:
+        - type: command
+          command: "curl -sf -m 2 -H 'X-Live-Meeting: 1' -H 'Content-Type: application/json' --data-binary @- \"http://127.0.0.1:${LIVE_MEETING_PORT:-47821}/api/hook?minutes=${LIVE_MEETING_HOOK_MINUTES:-5}\" || true"
+          timeout: 5
 ---
 
 # Start a live meeting
@@ -28,6 +37,8 @@ Start listening, then act as a quiet assistant who has heard everything said so 
    that they can just type questions. The app's window and red tray icon show it's
    recording, and they can mute or stop there. If the tool says the speech model is
    downloading or loading, mention it'll take a minute or two and audio is buffered meanwhile.
+   If `start_meeting` says a meeting is already being recorded (started from the app or another
+   chat), that's fine: this chat now follows it. Say so instead of treating it as an error.
    Add one brief reminder to let others know the conversation is being transcribed.
    If the tool reports an error, say what failed in plain words and point to the fix it gives.
 

@@ -5,7 +5,7 @@
 //! ```text
 //! meetings/<id>/meta.json         title, mode, started/stopped, status, stats
 //! meetings/<id>/transcript.jsonl  one utterance per line
-//! meetings/<id>/cursor.json       {"line": N}  lines already handed to Claude
+//! meetings/<id>/cursors/<s>.json  {"line": N}  lines already handed to each Claude session
 //! models/                         downloaded speech models
 //! vocabulary.txt                  optional names/terms, one per line
 //! ```
@@ -158,9 +158,13 @@ pub fn format_lines(lines: &[Line]) -> String {
         .join("\n")
 }
 
-/// Transcript lines Claude hasn't seen yet; advances the cursor.
-pub fn take_new_lines(id: &str) -> Vec<Line> {
-    let cursor = meeting_dir(id).join("cursor.json");
+/// Transcript lines `reader` hasn't seen yet; advances its cursor. Each Claude session that
+/// follows the meeting is its own reader, so one session reading doesn't hide lines from another.
+pub fn take_new_lines(id: &str, reader: &str) -> Vec<Line> {
+    let safe: String = reader.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').take(64).collect();
+    let dir = meeting_dir(id).join("cursors");
+    let _ = fs::create_dir_all(&dir);
+    let cursor = dir.join(format!("{}.json", if safe.is_empty() { "default" } else { &safe }));
     let seen = read_json(&cursor).and_then(|v| v["line"].as_u64()).unwrap_or(0) as usize;
     let lines = read_lines(id);
     if lines.len() <= seen {

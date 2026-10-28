@@ -2,7 +2,7 @@
 //!
 //! - `/mcp`: MCP tools for Claude
 //! - `GET /api/status`: current state as JSON
-//! - `GET /api/hook?minutes=5`: Claude Code `UserPromptSubmit` hook output (empty when idle)
+//! - `POST /api/hook?minutes=5`: Claude Code `UserPromptSubmit` hook output for the posting session (empty when idle)
 //! - `POST /api/{start,stop,mute,resume,toggle-mute}`: for shortcuts and scripts
 //!
 //! Only requests addressed to 127.0.0.1/localhost are accepted, and the control API
@@ -88,10 +88,10 @@ pub fn status_line(engine: &Engine) -> String {
 }
 
 /// What the prompt hook attaches: recent new lines, with a note when some were left out.
-fn hook_context(engine: &Engine, minutes: f64) -> Option<String> {
+fn hook_context(engine: &Engine, minutes: f64, session: &str) -> Option<String> {
     let s = engine.snapshot();
     let id = s.meeting_id.clone()?;
-    let new = store::take_new_lines(&id);
+    let new = store::take_new_lines(&id, session);
     let mut context = if let Some(last) = new.last() {
         let from = last.offset - minutes * 60.0;
         let recent: Vec<_> = new.iter().filter(|l| l.offset >= from).cloned().collect();
@@ -207,7 +207,7 @@ impl LiveMeeting {
         let Ok(Some((id, minutes, lines))) = tokio::task::spawn_blocking(move || engine.stop()).await else {
             return "No meeting is being recorded.".into();
         };
-        let unseen = store::take_new_lines(&id);
+        let unseen = store::take_new_lines(&id, "mcp");
         let mut out = format!("Stopped after {minutes} min. {lines} lines transcribed. Transcript saved at {}.",
                               store::meeting_dir(&id).join("transcript.jsonl").display());
         if !unseen.is_empty() {
@@ -240,7 +240,7 @@ impl LiveMeeting {
     async fn catch_up(&self) -> String {
         let s = self.engine.snapshot();
         let Some(id) = s.meeting_id else { return "No meeting is being recorded.".into() };
-        let new = store::take_new_lines(&id);
+        let new = store::take_new_lines(&id, "mcp");
         let mut extra = String::new();
         if s.status == "muted" {
             extra += "\n(The user has muted recording; nothing is being captured right now.)";
@@ -329,11 +329,14 @@ struct HookQuery {
     minutes: Option<f64>,
 }
 
-async fn api_hook(State(engine): State<Arc<Engine>>, headers: HeaderMap, Query(q): Query<HookQuery>) -> Response {
+/// Claude Code's UserPromptSubmit hook posts its input here; only `session_id` is used.
+async fn api_hook(State(engine): State<Arc<Engine>>, headers: HeaderMap, Query(q): Query<HookQuery>, body: String) -> Response {
     if !allowed(&headers, true) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    match hook_context(&engine, q.minutes.unwrap_or(5.0)) {
+    let input: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let session = input["session_id"].as_str().unwrap_or("hook");
+    match hook_context(&engine, q.minutes.unwrap_or(5.0), session) {
         Some(ctx) => axum::Json(json!({
             "hookSpecificOutput": { "hookEventName": "UserPromptSubmit", "additionalContext": ctx }
         })).into_response(),
@@ -375,7 +378,7 @@ pub fn router(engine: Arc<Engine>) -> Router {
     Router::new()
         .nest_service("/mcp", mcp)
         .route("/api/status", get(api_status))
-        .route("/api/hook", get(api_hook))
+        .route("/api/hook", get(api_hook).post(api_hook))
         .route("/api/{action}", post(api_control))
         .with_state(engine)
 }

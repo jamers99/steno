@@ -12,7 +12,7 @@ The repo has two parts:
 | Part | What it is |
 |---|---|
 | [`app/`](app) | The desktop app (Rust + Tauri). Captures audio, transcribes it, shows the tray and window, and serves MCP at `http://127.0.0.1:47821/mcp`. |
-| [`plugin/`](plugin) | The Claude Code plugin. `/meeting` and `/meeting-stop` skills, the MCP connection to the app, and a hook that attaches new transcript lines to each message. |
+| [`plugin/`](plugin) | The Claude Code plugin. `/meeting` and `/meeting-stop` skills, and the MCP connection to the app. |
 
 ## How it decides who's talking
 
@@ -72,6 +72,12 @@ claude plugin install live-meeting@jamers99
 
 With the app running, say "start listening" or run `/meeting`. The plugin connects to the app over local HTTP, so the app has to be running first. If you open the app after Claude Code, reconnect the server with `/mcp`.
 
+### What runs in your Claude chats
+
+Nothing, until you use `/meeting`. The plugin has no global hooks. Running `/meeting` registers a hook for that chat only: from then on, each message you send there asks the app for transcript lines that chat hasn't seen and attaches them (or nothing, once the meeting is over). Other chats, and chats where you never use `/meeting`, are untouched. Several chats can follow the same meeting, and each gets every line.
+
+A skill's hook lasts as long as that Claude Code process. If you restart Claude Code and resume the chat, Claude falls back to calling `catch_up` before answering.
+
 The hook uses `curl`, which ships with Windows 10 and later.
 
 ## Settings (environment variables for the app)
@@ -96,7 +102,7 @@ Besides MCP, the app serves a small control API on the same port. Requests must 
 | Request | Purpose |
 |---|---|
 | `GET /api/status` | Current state as JSON |
-| `GET /api/hook?minutes=5` | Output for Claude Code's `UserPromptSubmit` hook (empty when idle) |
+| `POST /api/hook?minutes=5` | Output for Claude Code's `UserPromptSubmit` hook, given the hook's input (empty when idle) |
 | `POST /api/start`, `stop`, `mute`, `resume`, `toggle-mute` | Control recording |
 
 ## Testing without a microphone
