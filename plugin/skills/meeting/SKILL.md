@@ -2,7 +2,7 @@
 name: meeting
 description: "This skill should be used when the user types /meeting or says \"start a meeting\", \"listen to this meeting\", \"start listening\", \"I'm in a call\", \"record this conversation\", \"listen in\", or \"transcribe this\". Starts live transcription of a call or an in-person conversation so Claude can answer questions about it while it's happening. Accepts an optional mode (\"room\" for mic only) and title.\n"
 metadata:
-  version: "0.2.0"
+  version: "0.3.0"
 ---
 
 # Start a live meeting
@@ -20,10 +20,14 @@ Start listening, then act as a quiet assistant who has heard everything said so 
 2. Use any remaining words as the title. Don't ask for one.
 3. If you already know names or terms likely to come up (a calendar event's attendees, the
    project being discussed), pass them as `vocabulary`. Don't go looking just for this.
-4. Call `start_meeting` from the live-meeting tools.
+4. Call `start_meeting` from the live-meeting tools. The tools are served by the Live Meeting
+   desktop app. If they're missing or the server can't be reached, tell the user to open the
+   Live Meeting app (it lives in the tray) and then reconnect the `live-meeting` server with
+   `/mcp`. Don't try to record any other way.
 5. Reply in one or two short lines: that it's listening (and whether it detected a call), and
-   that they can just type questions. If the tool says the speech model is loading for the
-   first time, mention it'll take a minute or two and audio is buffered meanwhile.
+   that they can just type questions. The app's window and red tray icon show it's
+   recording, and they can mute or stop there. If the tool says the speech model is
+   downloading or loading, mention it'll take a minute or two and audio is buffered meanwhile.
    Add one brief reminder to let others know the conversation is being transcribed.
    If the tool reports an error, say what failed in plain words and point to the fix it gives.
 
@@ -38,6 +42,9 @@ message until the meeting stops:
   older parts of the conversation.
 - If a `<live_meeting_error>` block or a recorder error appears, tell the user in one line:
   transcription may be failing even though it says it's listening.
+- If a `<live_meeting_status>` block or the tools say recording is muted, the user paused it on
+  purpose. Mention it only if they ask about something said while muted. Use `resume_meeting`
+  only when they ask you to; `mute_meeting` when they ask you to stop listening for a bit.
 - Assume questions refer to the meeting. "What did he say about the deadline?", "is that
   right?", "how much was it?" and "pull that issue up" mean things from the conversation.
   Resolve "he/she/they/that/it" from the transcript.

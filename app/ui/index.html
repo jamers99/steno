@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Live Meeting</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header id="banner" class="idle">
+    <div class="status">
+      <span class="dot" aria-hidden="true"></span>
+      <div>
+        <div id="status-text">Not recording</div>
+        <div id="status-sub" class="sub"></div>
+      </div>
+      <span id="elapsed" class="elapsed"></span>
+    </div>
+    <div class="controls">
+      <div id="idle-controls">
+        <select id="mode" aria-label="Mode">
+          <option value="auto">Auto (detect calls)</option>
+          <option value="room">Room (mic only)</option>
+          <option value="call">Call</option>
+        </select>
+        <button id="start" class="primary">Start listening</button>
+      </div>
+      <div id="active-controls" hidden>
+        <button id="mute">Mute</button>
+        <button id="stop" class="danger">Stop</button>
+      </div>
+    </div>
+  </header>
+
+  <div id="model" class="model" hidden>
+    <span id="model-text"></span>
+    <progress id="model-progress" max="1" hidden></progress>
+  </div>
+
+  <main id="transcript" aria-live="polite">
+    <p id="empty" class="empty">Nothing transcribed yet. Start listening here, or ask Claude to with <code>/meeting</code>.</p>
+  </main>
+
+  <footer>
+    <span id="footer-text">Model loading…</span>
+    <span id="mcp" class="mcp"></span>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

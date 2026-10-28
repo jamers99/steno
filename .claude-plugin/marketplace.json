@@ -1,11 +1,12 @@
 {
   "name": "jamers99",
   "owner": { "name": "James" },
+  "description": "James's Claude Code plugins.",
   "plugins": [
     {
       "name": "live-meeting",
-      "source": "./",
-      "description": "Claude listens along to your meeting, transcribed locally, so you can ask questions mid-conversation."
+      "source": "./plugin",
+      "description": "Claude listens along to your meeting through the Live Meeting desktop app, transcribed locally."
     }
   ]
 }

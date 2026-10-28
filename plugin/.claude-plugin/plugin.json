@@ -1,0 +1,16 @@
+{
+  "name": "live-meeting",
+  "version": "0.3.0",
+  "description": "Claude listens along to your meeting through the Live Meeting desktop app: transcribed locally, with a tray icon that always shows when it's recording.",
+  "author": {
+    "name": "James"
+  },
+  "keywords": ["meeting", "transcription", "whisper", "linux", "windows"],
+  "license": "MIT",
+  "mcpServers": {
+    "live-meeting": {
+      "type": "http",
+      "url": "http://127.0.0.1:47821/mcp"
+    }
+  }
+}

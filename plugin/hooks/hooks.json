@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -sf -m 2 -H 'X-Live-Meeting: 1' \"http://127.0.0.1:${LIVE_MEETING_PORT:-47821}/api/hook?minutes=${LIVE_MEETING_HOOK_MINUTES:-5}\" || true",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

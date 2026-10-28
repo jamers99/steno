@@ -1,70 +1,114 @@
-# live-meeting
+# Live Meeting
 
-Start a meeting and Claude listens along. Type questions mid-conversation and Claude answers with full context of what's been said, plus any of your other connectors.
+A small desktop app that transcribes your meetings locally and lets Claude listen along. Type questions mid-conversation and Claude answers with what's been said as context.
 
-- **`/meeting`** starts listening to your **mic + your computer's audio output**. While a call app (Teams, Zoom, Meet in a browser…) is using the mic, lines are labeled Me/Remote. Otherwise it's an in-person conversation: mic lines are labeled Room and speaker audio (music, videos) is ignored. It switches by itself if a call starts or ends.
-- **`/meeting room`** listens to the **mic only**. **`/meeting call`** always treats it as a call.
-- **`/meeting-stop`** stops listening and offers a recap with decisions and action items.
+- **You always know when it's recording.** The tray icon is grey when idle, red while recording and amber while muted. Whenever recording starts (including when Claude starts it), the window opens and a notification says so.
+- **Mute anytime** from the window, the tray menu, or a keyboard shortcut. Muting releases the microphone entirely.
+- **Everything stays on your machine.** Speech is transcribed with Whisper (whisper.cpp). Only transcript text reaches Claude, when you ask.
+- **Works on Linux and Windows.**
 
-You can also just say "start listening" or "meeting's over".
+The repo has two parts:
 
-Transcription runs **locally** with Whisper (faster-whisper), so audio never leaves your machine. Only transcript text reaches Claude, as part of your conversation.
-
-## How context reaches Claude
-
-- A prompt hook attaches what was said since your last message to each message you send: the last 5 minutes of it, with a note telling Claude to call `read_transcript` for anything earlier. Nothing is attached when no meeting is active. This applies wherever plugin hooks run.
-- If transcription is failing, the error is attached too, so Claude can tell you instead of claiming it's listening.
-- Claude also calls `catch_up` before answering during a meeting, so it works where hooks don't run.
-- Lines are labeled **Me** (your mic), **Remote** (call audio), or **Room** (mic when there's no call). Short pauses split speech into pieces; consecutive pieces from the same speaker are joined when shown to Claude.
-
-## Requirements (Linux)
-
-- PipeWire with `parec` (Arch: `libpulse`; Debian/Ubuntu: `pulseaudio-utils`), or `pw-record`.
-- [`uv`](https://docs.astral.sh/uv/) (Arch: `sudo pacman -S uv`). The plugin's Python dependencies install automatically on first use.
-- On the first `/meeting`, the speech model downloads (~1.6 GB for `large-v3-turbo` on a GPU, ~500 MB for `small.en` on CPU), which takes a minute or two. Audio is buffered while it loads.
-- **NVIDIA GPU (optional, much faster):** the cuBLAS/cuDNN libraries (~1 GB) are installed automatically when `nvidia-smi` finds a GPU. No system CUDA install is needed. If the GPU can't be used, it falls back to CPU.
-
-## Settings (optional environment variables)
-
-| Variable | Default | What it does |
-|---|---|---|
-| `LIVE_MEETING_MODEL` | `large-v3-turbo` (GPU), `small.en` (CPU) | Whisper model. `base.en` is faster, `distil-large-v3` is an English-only alternative. |
-| `LIVE_MEETING_LANGUAGE` | `en` | Spoken language code. Leave empty to auto-detect. |
-| `LIVE_MEETING_VOCAB` | none | Comma-separated names and terms to help spelling (people, products). Also read from `vocabulary.txt` in the data folder, one per line, and from `start_meeting`'s `vocabulary`. |
-| `LIVE_MEETING_HOOK_MINUTES` | `5` | Minutes of new transcript attached to each message. |
-| `LIVE_MEETING_MIC` | default source | PipeWire/Pulse source name for the mic (`pactl list short sources`). |
-| `LIVE_MEETING_MONITOR` | default sink monitor | Source to capture call audio from. |
-| `LIVE_MEETING_HOME` | `~/.local/share/live-meeting` | Where transcripts are stored. |
-
-## Tips
-
-- **Headphones give the cleanest transcript on calls.** On speakers, the mic re-hears the call. The recorder drops most of those echoed lines, but not all.
-- Expect a little lag: a line is transcribed once the speaker pauses (~0.6 s). On CPU, transcription adds a second or two.
-- Transcripts are kept per meeting under `~/.local/share/live-meeting/meetings/`. Ask Claude about past meetings with "list my meetings" or "what did we decide in yesterday's sync".
-- **Tell people you're transcribing.** Some places, including Pennsylvania, require everyone's consent to record a conversation.
-
-## Components
-
-| Component | Purpose |
+| Part | What it is |
 |---|---|
-| Skills `meeting`, `meeting-stop` | Start/stop, and how Claude behaves during a meeting |
-| MCP server `live-meeting` | `start_meeting`, `stop_meeting`, `meeting_status`, `catch_up`, `read_transcript`, `search_transcript`, `list_meetings` |
-| Hook `UserPromptSubmit` | Attaches new transcript lines to each message |
-| `server/recorder.py` | Background capture → Silero voice detection → local Whisper → `transcript.jsonl`; call detection in auto mode |
+| [`app/`](app) | The desktop app (Rust + Tauri). Captures audio, transcribes it, shows the tray and window, and serves MCP at `http://127.0.0.1:47821/mcp`. |
+| [`plugin/`](plugin) | The Claude Code plugin. `/meeting` and `/meeting-stop` skills, the MCP connection to the app, and a hook that attaches new transcript lines to each message. |
 
-## Installing from this repo
+## How it decides who's talking
+
+In the default **auto** mode it listens to your mic and your computer's audio output:
+
+- While another app (Teams, Zoom, Meet in a browser…) is using the mic, it treats it as a call: your mic is **Me** and the computer's audio is **Remote**.
+- Otherwise it's an in-person conversation: the mic is **Room**, and computer audio (music, videos) is ignored.
+
+You can also pick **room** (mic only) or **call** in the app, or ask Claude for them.
+
+## Build and run
+
+You need Rust ([mise](https://mise.jdx.dev) installs it from `mise.toml`) and cmake (also in `mise.toml`).
+
+**Linux** (Arch package names): `webkit2gtk-4.1`, `libayatana-appindicator`, and `pipewire-pulse` (for `parec`) or `pipewire`.
+
+```bash
+cd app
+cargo build --release
+./target/release/live-meeting
+```
+
+**NVIDIA/AMD/Intel GPU** (much faster, and uses the more accurate `large-v3-turbo` model): install the Vulkan headers and shader compiler (`vulkan-headers`, `shaderc` on Arch; the Vulkan SDK on Windows), then:
+
+```bash
+cargo build --release --features vulkan
+```
+
+`--features cuda` works too if you have the CUDA toolkit.
+
+**Windows**: install the Rust toolchain (MSVC), cmake, and the WebView2 runtime (already on Windows 11). For an installer, use the Tauri CLI: `cargo install tauri-cli` and then `cargo tauri build` in `app/`.
+
+The first time it runs, it downloads the speech model into its data folder (`~/.local/share/live-meeting/models`, or `%LOCALAPPDATA%\live-meeting\models` on Windows): about 190 MB for `small.en` on CPU, or 570 MB for `large-v3-turbo` on GPU.
+
+### Start it with your session
+
+- **Hyprland/Omarchy**: add `exec-once = /path/to/live-meeting --background` to `~/.config/hypr/autostart.conf`.
+- **Other Linux desktops**: a `.desktop` file in `~/.config/autostart` with `Exec=/path/to/live-meeting --background`.
+- **Windows**: a shortcut to `live-meeting.exe --background` in `shell:startup`.
+
+### Keyboard shortcuts
+
+Running the binary again with an action controls the running app:
+
+```bash
+live-meeting toggle-mute    # also: start, stop, mute, resume, show
+```
+
+For example, in Hyprland: `bind = SUPER SHIFT, M, exec, live-meeting toggle-mute`.
+
+## Install the Claude Code plugin
 
 ```bash
 claude plugin marketplace add ~/repos/jamers99/live-meeting
 claude plugin install live-meeting@jamers99
 ```
 
+With the app running, say "start listening" or run `/meeting`. The plugin connects to the app over local HTTP, so the app has to be running first. If you open the app after Claude Code, reconnect the server with `/mcp`.
+
+The hook uses `curl`, which ships with Windows 10 and later.
+
+## Settings (environment variables for the app)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `LIVE_MEETING_MODEL` | `large-v3-turbo-q5_0` (GPU), `small.en-q5_1` (CPU) | Any [whisper.cpp model](https://huggingface.co/ggerganov/whisper.cpp) name, e.g. `base.en`, `medium.en-q5_0`. |
+| `LIVE_MEETING_LANGUAGE` | `en` | Spoken language code. Empty to auto-detect (needs a multilingual model). |
+| `LIVE_MEETING_VOCAB` | none | Comma-separated names and terms to help spelling. Also read from `vocabulary.txt` in the data folder (one per line) and from `start_meeting`'s `vocabulary`. |
+| `LIVE_MEETING_PORT` | `47821` | Port for MCP and the control API. Set the same variable for Claude Code so the hook follows it. |
+| `LIVE_MEETING_MIC`, `LIVE_MEETING_MONITOR` | system defaults | Capture devices (PipeWire source names on Linux, device names on Windows). |
+| `LIVE_MEETING_CPU` | unset | Set to force the CPU even in a GPU build. |
+| `LIVE_MEETING_HOME` | platform data folder | Where meetings and models live. |
+
+Claude Code side: `LIVE_MEETING_HOOK_MINUTES` (default `5`) sets how many minutes of new transcript the hook attaches. Anything older is left to `read_transcript`.
+
+## Local API
+
+Besides MCP, the app serves a small control API on the same port. Requests must be addressed to `127.0.0.1`/`localhost`, and control requests need an `X-Live-Meeting` header and no `Origin`, so web pages can't drive it.
+
+| Request | Purpose |
+|---|---|
+| `GET /api/status` | Current state as JSON |
+| `GET /api/hook?minutes=5` | Output for Claude Code's `UserPromptSubmit` hook (empty when idle) |
+| `POST /api/start`, `stop`, `mute`, `resume`, `toggle-mute` | Control recording |
+
 ## Testing without a microphone
 
 ```bash
-mkdir -p /tmp/lm/meetings/t1
-LIVE_MEETING_HOME=/tmp/lm LIVE_MEETING_TEST_SPEED=4 uv run --script server/recorder.py \
-  --meeting-id t1 --test-input me=speech.wav --test-input remote=other.wav
+cd app
+LIVE_MEETING_TEST_SPEED=4 cargo run -- --headless --test-input me=speech.wav --test-input remote=other.wav
 ```
 
-Inputs must be 16 kHz mono 16-bit WAV.
+Inputs must be 16 kHz mono 16-bit WAV. Transcript lines print to stdout, and MCP is served as usual.
+
+## Transcripts
+
+Each meeting is saved under `meetings/<id>/` in the data folder (`transcript.jsonl` and `meta.json`). Ask Claude about past meetings with "list my meetings" or "what did we decide in yesterday's sync".
+
+**Tell people you're transcribing.** Some places, including Pennsylvania, require everyone's consent to record a conversation.
