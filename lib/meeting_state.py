@@ -176,9 +176,26 @@ def read_lines(meeting_id: str) -> list[dict]:
     return out
 
 
+MERGE_GAP_SEC = 1.5
+
+
+def merge_lines(lines: list[dict]) -> list[dict]:
+    """Join consecutive lines from the same speaker split by a short pause."""
+    out: list[dict] = []
+    for ln in lines:
+        prev = out[-1] if out else None
+        if (prev and prev.get("src") == ln.get("src") and "end" in prev
+                and ln.get("offset", 0.0) - prev["end"] <= MERGE_GAP_SEC):
+            prev["text"] = f"{prev['text'].rstrip()} {ln.get('text', '').strip()}"
+            prev["end"] = ln.get("end", ln.get("offset", prev["end"]))
+        else:
+            out.append(dict(ln))
+    return out
+
+
 def format_lines(lines: list[dict]) -> str:
     rows = []
-    for ln in lines:
+    for ln in merge_lines(lines):
         stamp = ln.get("clock") or ""
         who = SOURCE_LABELS.get(ln.get("src", ""), ln.get("src", "?"))
         rows.append(f"[{stamp}] {who}: {ln.get('text', '').strip()}")

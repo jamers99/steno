@@ -2,7 +2,7 @@
 name: meeting
 description: "This skill should be used when the user types /meeting or says \"start a meeting\", \"listen to this meeting\", \"start listening\", \"I'm in a call\", \"record this conversation\", \"listen in\", or \"transcribe this\". Starts live transcription of a call or an in-person conversation so Claude can answer questions about it while it's happening. Accepts an optional mode (\"room\" for mic only) and title.\n"
 metadata:
-  version: "0.1.0"
+  version: "0.2.0"
 ---
 
 # Start a live meeting
@@ -12,14 +12,18 @@ Start listening, then act as a quiet assistant who has heard everything said so 
 ## Starting
 
 1. Pick the mode from the user's words (arguments: `$ARGUMENTS`):
-   - `room` if they say room, desk, in person, "just the mic", or "nothing from my computer".
-   - Otherwise `call`. Call mode records the mic plus the computer's audio output, so it also
-     works for someone sitting at the desk. Never ask which mode; default to `call`.
+   - `room` if they say room, in person, "just the mic", or "nothing from my computer".
+   - `call` only if they explicitly say to treat it as a call.
+   - Otherwise `auto`. It records the mic plus the computer's audio output, and switches
+     between call labels (Me/Remote) and Room by itself depending on whether a call app is
+     using the mic. Never ask which mode.
 2. Use any remaining words as the title. Don't ask for one.
-3. Call `start_meeting` from the live-meeting tools.
-4. Reply in one or two short lines: that it's listening (and in which mode), and that they can
-   just type questions. If the tool says the speech model is loading for the first time,
-   mention it'll take a minute or two and audio is buffered meanwhile.
+3. If you already know names or terms likely to come up (a calendar event's attendees, the
+   project being discussed), pass them as `vocabulary`. Don't go looking just for this.
+4. Call `start_meeting` from the live-meeting tools.
+5. Reply in one or two short lines: that it's listening (and whether it detected a call), and
+   that they can just type questions. If the tool says the speech model is loading for the
+   first time, mention it'll take a minute or two and audio is buffered meanwhile.
    Add one brief reminder to let others know the conversation is being transcribed.
    If the tool reports an error, say what failed in plain words and point to the fix it gives.
 
@@ -29,13 +33,16 @@ The user is in a live conversation and glancing at Claude between sentences. For
 message until the meeting stops:
 
 - Get fresh context first. If the message arrived with a `<live_meeting_transcript>` block,
-  use it. Otherwise call `catch_up` before answering. Use `read_transcript` with
-  `last_minutes` when you need older parts of the conversation.
+  use it. Otherwise call `catch_up` before answering. The block only holds the last few
+  minutes since your previous turn; use `read_transcript` with `last_minutes` when you need
+  older parts of the conversation.
+- If a `<live_meeting_error>` block or a recorder error appears, tell the user in one line:
+  transcription may be failing even though it says it's listening.
 - Assume questions refer to the meeting. "What did he say about the deadline?", "is that
   right?", "how much was it?" and "pull that issue up" mean things from the conversation.
   Resolve "he/she/they/that/it" from the transcript.
 - Labels: **Me** is the user, **Remote** is people on the call, **Room** is everyone near the
-  mic in room mode (the user and colleagues mixed — infer who is who from context).
+  mic when there's no call (the user and colleagues mixed — infer who is who from context).
 - Answer fast and short — a sentence or a few bullets. They are mid-conversation.
 - Use other connected tools freely when the question calls for them (look up the issue
   mentioned, check a calendar, query data), then answer in the context of what was said.

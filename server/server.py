@@ -56,36 +56,59 @@ def _clip(text: str) -> str:
     return "…(earlier lines omitted; use read_transcript with a smaller window)…\n" + text[-MAX_CHARS:]
 
 
+CUDA_LIBS = ["nvidia-cublas-cu12", "nvidia-cudnn-cu12>=9,<10"]
+
+
+def _has_nvidia_gpu() -> bool:
+    if not shutil.which("nvidia-smi"):
+        return False
+    try:
+        return subprocess.run(["nvidia-smi", "-L"], capture_output=True, timeout=5).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def _status_line(mid: str) -> str:
     meta = ms.get_meta(mid)
     status = meta.get("status", "unknown")
     friendly = {
         "starting": "starting up",
-        "loading_model": "loading the speech model (the first run downloads it, ~500 MB; a minute or two)",
+        "loading_model": ("loading the speech model (the first run downloads it: ~1.6 GB with a GPU, "
+                          "~500 MB without; a minute or two)"),
         "recording": "listening",
         "stopped": "stopped",
         "failed": "stopped with an error",
     }.get(status, status)
+    mode = meta.get("mode")
+    if mode == "auto" and "in_call" in meta:
+        mode = (f"auto: on a call ({meta.get('call_app')})" if meta["in_call"]
+                else "auto: no call detected, room mode")
     n = len(ms.read_lines(mid))
-    out = f"Meeting '{meta.get('title') or mid}' ({meta.get('mode')} mode): {friendly}. {n} lines transcribed."
+    out = f"Meeting '{meta.get('title') or mid}' ({mode}): {friendly}. {n} lines transcribed."
+    if meta.get("heard"):
+        out += f" {meta['heard']} utterances heard, {meta.get('failed', 0)} failed."
+    if meta.get("device"):
+        out += f" Model {meta.get('model')} on {meta['device'].upper()}."
     if meta.get("error"):
         out += f"\nError: {meta['error']}"
     return out
 
 
 @mcp.tool()
-def start_meeting(mode: str = "call", title: str = "") -> str:
+def start_meeting(mode: str = "auto", title: str = "", vocabulary: str = "") -> str:
     """Start listening to a meeting in the background.
 
-    mode: "call" captures the user's microphone AND everything playing through their
-    speakers/headphones (Teams, Zoom, Meet...). Use it by default; it also works fine
-    for in-person conversations. "room" captures only the microphone, for an in-person
-    conversation when nothing should be picked up from the computer's audio.
+    mode: "auto" (default) captures the microphone and the computer's audio output, and
+    labels lines Me/Remote while a call app (Teams, Zoom, Meet in a browser...) is using
+    the mic, or Room otherwise. "call" always treats it as a call. "room" captures only
+    the microphone, for an in-person conversation.
     title: optional short name for the meeting.
+    vocabulary: optional comma-separated names and terms likely to come up (attendees,
+    product names), to help the speech model spell them right.
     """
     mode = mode.strip().lower()
-    if mode not in ("call", "room"):
-        return "mode must be 'call' or 'room'."
+    if mode not in ("auto", "call", "room"):
+        return "mode must be 'auto', 'call' or 'room'."
     active = ms.active_meeting_id()
     if active:
         return "A meeting is already being recorded.\n" + _status_line(active)
@@ -98,11 +121,15 @@ def start_meeting(mode: str = "call", title: str = "") -> str:
     d = ms.meeting_dir(mid)
     d.mkdir(parents=True, exist_ok=True)
     ms.write_json(d / "meta.json", {"id": mid, "title": title or None, "mode": mode,
+                                     "vocabulary": vocabulary.strip() or None,
                                      "status": "starting", "launched_at": time.time()})
     (d / "transcript.jsonl").touch()
     log = open(d / "recorder.log", "ab")
+    # The CUDA libraries are ~1 GB, so only pull them in where they can be used.
+    extra = [arg for lib in CUDA_LIBS for arg in ("--with", lib)] if _has_nvidia_gpu() else []
     subprocess.Popen(
-        [uv, "run", "--quiet", "--script", str(HERE / "recorder.py"), "--meeting-id", mid, "--mode", mode],
+        [uv, "run", "--quiet", *extra, "--script", str(HERE / "recorder.py"),
+         "--meeting-id", mid, "--mode", mode],
         stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True,
         env={**os.environ, "PYTHONUNBUFFERED": "1"},
     )
@@ -160,12 +187,13 @@ def catch_up() -> str:
     if not mid:
         return "No meeting is being recorded."
     new = ms.take_new_lines(mid)
-    status = ms.get_meta(mid).get("status")
+    meta = ms.get_meta(mid)
+    error = f"\nRecorder error: {meta['error']}" if meta.get("error") else ""
     if not new:
-        if status == "loading_model":
-            return "Nothing new yet — still loading the speech model; audio is being buffered."
-        return "Nothing new has been said since you last looked."
-    return _clip(ms.format_lines(new))
+        if meta.get("status") == "loading_model":
+            return "Nothing new yet — still loading the speech model; audio is being buffered." + error
+        return "Nothing new has been said since you last looked." + error
+    return _clip(ms.format_lines(new)) + error
 
 
 @mcp.tool()
