@@ -101,10 +101,10 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
     let start_stop = MenuItem::with_id(app, "start_stop", "Start listening", true, None::<&str>)?;
     let mute = MenuItem::with_id(app, "mute", "Mute", false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Live Meeting", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Live Meeting", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&status, &sep, &start_stop, &mute, &show, &sep2, &quit])?;
+    let menu = Menu::with_items(app, &[&status, &sep, &start_stop, &mute, &show, &sep2, &quit_item])?;
     let engine = engine.clone();
     let icon = TrayIconBuilder::with_id("main")
         .icon(dot_icon([120, 120, 120], false))
@@ -118,13 +118,7 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
                 std::thread::spawn(move || e.set_muted(e.snapshot().status != "muted"));
             }
             "show" => show_window(app),
-            "quit" => {
-                let (e, app) = (engine.clone(), app.clone());
-                std::thread::spawn(move || {
-                    e.stop();
-                    app.exit(0);
-                });
-            }
+            "quit" => quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, ev| {
@@ -169,7 +163,43 @@ fn show_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
+        float_on_hyprland();
     }
+}
+
+/// Tiling Hyprland would stretch the window across the screen, so the first time it
+/// appears, float it at its normal size in the middle. Other desktops float it anyway.
+fn float_on_hyprland() {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() || DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        // Supports both the Lua dispatchers (Hyprland 0.55+) and the older ones.
+        let dispatch = |lua: String, legacy: &[&str]| {
+            let ok = std::process::Command::new("hyprctl").args(["dispatch", &lua]).output()
+                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("rror"))
+                .unwrap_or(false);
+            if !ok {
+                let _ = std::process::Command::new("hyprctl").arg("dispatch").args(legacy).output();
+            }
+        };
+        for _ in 0..30 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let Ok(out) = std::process::Command::new("hyprctl").args(["clients", "-j"]).output() else { return };
+            let clients: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
+            let Some(c) = clients.iter().find(|c| c["pid"].as_u64() == Some(std::process::id() as u64)) else { continue };
+            if c["floating"].as_bool() == Some(true) {
+                return;
+            }
+            let w = format!("address:{}", c["address"].as_str().unwrap_or_default());
+            dispatch(format!("hl.dsp.window.float({{ window = \"{w}\", action = \"toggle\" }})"), &["togglefloating", &w]);
+            dispatch(format!("hl.dsp.window.resize({{ window = \"{w}\", x = 460, y = 640 }})"),
+                     &["resizewindowpixel", "exact 460 640,", &w]);
+            dispatch(format!("hl.dsp.window.center({{ window = \"{w}\" }})"), &["centerwindow"]);
+            return;
+        }
+    });
 }
 
 fn notify(app: &AppHandle, title: &str, body: &str) {
@@ -191,26 +221,35 @@ fn handle_action(app: &AppHandle, action: &str) {
             std::thread::spawn(move || engine.set_muted(muted));
         }
         "show" => show_window(app),
+        "quit" => quit(app),
         _ => {}
     }
+}
+
+fn quit(app: &AppHandle) {
+    let (engine, app) = (app.state::<Arc<Engine>>().inner().clone(), app.clone());
+    std::thread::spawn(move || {
+        engine.stop();
+        app.exit(0);
+    });
 }
 
 // ---------------------------------------------------------------- app
 
 pub fn run(args: Args) {
-    let engine = Engine::new(true);
-    let setup_engine = engine.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             let a = parse_args(argv.into_iter().skip(1));
             handle_action(app, a.action.as_deref().unwrap_or("show"));
         }))
         .plugin(tauri_plugin_notification::init())
-        .manage(engine)
         .invoke_handler(tauri::generate_handler![get_state, get_lines, start, stop, set_muted, mcp_url])
         .setup(move |app| {
             let handle = app.handle().clone();
-            let engine = setup_engine;
+            // Created here, after the single-instance check: a second launch (e.g. `live-meeting
+            // toggle-mute`) hands its arguments over and exits before touching the GPU.
+            let engine = Engine::new(true);
+            app.manage(engine.clone());
             app.manage(build_tray(&handle, &engine)?);
 
             let h = handle.clone();

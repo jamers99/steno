@@ -5,7 +5,7 @@ A small desktop app that transcribes your meetings locally and lets Claude liste
 - **You always know when it's recording.** The tray icon is grey when idle, red while recording and amber while muted. Whenever recording starts (including when Claude starts it), the window opens and a notification says so.
 - **Mute anytime** from the window, the tray menu, or a keyboard shortcut. Muting releases the microphone entirely.
 - **Everything stays on your machine.** Speech is transcribed with Whisper (whisper.cpp). Only transcript text reaches Claude, when you ask.
-- **Works on Linux and Windows.**
+- **Works on Linux and Windows.** On Hyprland the window floats at its normal size instead of tiling.
 
 The repo has two parts:
 
@@ -35,13 +35,13 @@ cargo build --release
 ./target/release/live-meeting
 ```
 
-**NVIDIA/AMD/Intel GPU** (much faster, and uses the more accurate `large-v3-turbo` model): install the Vulkan headers and shader compiler (`vulkan-headers`, `shaderc` on Arch; the Vulkan SDK on Windows), then:
+**GPU build** (much faster, and uses the more accurate `large-v3-turbo` model; works on NVIDIA, AMD and Intel through Vulkan):
 
 ```bash
-cargo build --release --features vulkan
+mise run build-gpu
 ```
 
-`--features cuda` works too if you have the CUDA toolkit.
+No sudo needed. Running a GPU build only needs a Vulkan driver, which comes with your graphics driver. Building it also needs the Vulkan C headers, so if they aren't installed, [`app/scripts/build-gpu.sh`](app/scripts/build-gpu.sh) fetches them into `app/.vulkan-sdk/`. It needs `glslc` (Arch: `shaderc`). On laptops with both an integrated and a discrete GPU, the discrete one is used. On Windows, install the Vulkan SDK and run `cargo build --release --features vulkan`. `--features cuda` works too if you have the CUDA toolkit.
 
 **Windows**: install the Rust toolchain (MSVC), cmake, and the WebView2 runtime (already on Windows 11). For an installer, use the Tauri CLI: `cargo install tauri-cli` and then `cargo tauri build` in `app/`.
 
@@ -58,7 +58,7 @@ The first time it runs, it downloads the speech model into its data folder (`~/.
 Running the binary again with an action controls the running app:
 
 ```bash
-live-meeting toggle-mute    # also: start, stop, mute, resume, show
+live-meeting toggle-mute    # also: start, stop, mute, resume, show, quit
 ```
 
 For example, in Hyprland: `bind = SUPER SHIFT, M, exec, live-meeting toggle-mute`.
@@ -84,6 +84,7 @@ The hook uses `curl`, which ships with Windows 10 and later.
 | `LIVE_MEETING_PORT` | `47821` | Port for MCP and the control API. Set the same variable for Claude Code so the hook follows it. |
 | `LIVE_MEETING_MIC`, `LIVE_MEETING_MONITOR` | system defaults | Capture devices (PipeWire source names on Linux, device names on Windows). |
 | `LIVE_MEETING_CPU` | unset | Set to force the CPU even in a GPU build. |
+| `LIVE_MEETING_GPU` | discrete GPU | Vulkan device index to use (the app logs the list at startup). |
 | `LIVE_MEETING_HOME` | platform data folder | Where meetings and models live. |
 
 Claude Code side: `LIVE_MEETING_HOOK_MINUTES` (default `5`) sets how many minutes of new transcript the hook attaches. Anything older is left to `read_transcript`.

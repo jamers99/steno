@@ -1,3 +1,13 @@
 [tools]
 cmake = "latest"
 rust = "stable"
+
+[tasks.build]
+description = "Build the app (CPU)"
+dir = "app"
+run = "cargo build --release"
+
+[tasks.build-gpu]
+description = "Build the app with Vulkan GPU support (no sudo needed)"
+dir = "app"
+run = "scripts/build-gpu.sh"

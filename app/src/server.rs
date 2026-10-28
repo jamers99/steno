@@ -380,11 +380,18 @@ pub fn router(engine: Arc<Engine>) -> Router {
         .with_state(engine)
 }
 
-pub async fn serve(engine: Arc<Engine>) -> anyhow::Result<()> {
+pub async fn bind() -> anyhow::Result<tokio::net::TcpListener> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port()));
-    let listener = tokio::net::TcpListener::bind(addr).await
-        .map_err(|e| anyhow::anyhow!("can't listen on {addr} ({e}); is Live Meeting already running?"))?;
-    log::info!("MCP server on http://{addr}/mcp");
+    tokio::net::TcpListener::bind(addr).await
+        .map_err(|e| anyhow::anyhow!("can't listen on {addr} ({e}); is Live Meeting already running?"))
+}
+
+pub async fn serve_on(listener: tokio::net::TcpListener, engine: Arc<Engine>) -> anyhow::Result<()> {
+    log::info!("MCP server on http://{}/mcp", listener.local_addr()?);
     axum::serve(listener, router(engine)).await?;
     Ok(())
+}
+
+pub async fn serve(engine: Arc<Engine>) -> anyhow::Result<()> {
+    serve_on(bind().await?, engine).await
 }

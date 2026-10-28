@@ -164,17 +164,20 @@ pub struct Transcriber {
 impl Transcriber {
     pub fn new(model: &Path, name: &str) -> Result<Self> {
         let threads = std::thread::available_parallelism().map(|n| n.get() as i32 - 1).unwrap_or(4).max(1);
-        let gpu = gpu_name();
+        let gpu = pick_gpu();
         let mut params = WhisperContextParameters::default();
         params.use_gpu(gpu.is_some());
         params.flash_attn(gpu.is_some());
+        if let Some((id, _)) = &gpu {
+            params.gpu_device(*id);
+        }
         let ctx = WhisperContext::new_with_params(model, params)
             .map_err(|e| anyhow::anyhow!("loading {name}: {e:?}"))?;
         let state = ctx.create_state().map_err(|e| anyhow::anyhow!("creating whisper state: {e:?}"))?;
         Ok(Self {
             _ctx: ctx,
             state,
-            device: gpu.unwrap_or_else(|| "CPU".into()),
+            device: gpu.map(|(_, name)| name).unwrap_or_else(|| "CPU".into()),
             name: name.into(),
             language: std::env::var("LIVE_MEETING_LANGUAGE").unwrap_or_else(|_| "en".into()),
             threads,
@@ -224,21 +227,43 @@ impl Transcriber {
     }
 }
 
-/// Name of the GPU Whisper will run on, if this build supports one and it's present.
-fn gpu_name() -> Option<String> {
+/// The GPU Whisper will run on (device index and a display name), if this build supports
+/// one and it's present. Prefers a discrete GPU over an integrated one (whose "memory" is
+/// shared system RAM, so it can't be compared), then the most memory.
+/// `LIVE_MEETING_GPU=<index>` overrides it.
+fn pick_gpu() -> Option<(i32, String)> {
     if std::env::var("LIVE_MEETING_CPU").is_ok() {
         return None;
     }
     #[cfg(feature = "vulkan")]
     {
-        return whisper_rs::vulkan::list_devices().first().map(|d| format!("GPU ({}, Vulkan)", d.name));
+        let devices = whisper_rs::vulkan::list_devices();
+        for d in &devices {
+            log::info!("Vulkan device {}: {} ({} MB)", d.id, d.name, d.vram.total / (1 << 20));
+        }
+        let wanted: Option<i32> = std::env::var("LIVE_MEETING_GPU").ok().and_then(|s| s.parse().ok());
+        let d = match wanted {
+            Some(id) => devices.iter().find(|d| d.id == id),
+            None => devices.iter().filter(|d| !d.name.contains("llvmpipe"))
+                .max_by_key(|d| (!is_integrated(&d.name), d.vram.total)),
+        }?;
+        return Some((d.id, format!("GPU ({}, Vulkan)", d.name)));
     }
     #[cfg(all(feature = "cuda", not(feature = "vulkan")))]
     {
-        return Some("GPU (CUDA)".into());
+        let id = std::env::var("LIVE_MEETING_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        return Some((id, "GPU (CUDA)".into()));
     }
     #[allow(unreachable_code)]
     None
+}
+
+#[cfg(feature = "vulkan")]
+fn is_integrated(name: &str) -> bool {
+    let n = name.to_lowercase();
+    let discrete = ["nvidia", "geforce", "quadro", "radeon rx", "radeon pro", "arc a", "arc b"];
+    let integrated = ["intel", "iris", "uhd", "radeon graphics", "radeon(tm) graphics", "vega", "adreno", "apple"];
+    !discrete.iter().any(|d| n.contains(d)) && integrated.iter().any(|i| n.contains(i))
 }
 
 /// Whisper prompt biasing recognition towards names and terms likely to come up.

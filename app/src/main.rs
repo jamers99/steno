@@ -3,7 +3,7 @@
 //! ```text
 //! live-meeting                     open the app (window + tray)
 //! live-meeting --background        start in the tray only (for autostart)
-//! live-meeting start|stop|mute|resume|toggle-mute|show
+//! live-meeting start|stop|mute|resume|toggle-mute|show|quit
 //!                                  control the running app (e.g. from a keyboard shortcut)
 //! live-meeting --headless [--test-input LABEL=FILE.wav ...]
 //!                                  no GUI: just the engine and MCP server (for testing)
@@ -40,7 +40,7 @@ pub fn parse_args(argv: impl IntoIterator<Item = String>) -> Args {
                     args.test_inputs.push((label, path));
                 }
             }
-            "start" | "stop" | "mute" | "resume" | "toggle-mute" | "show" => args.action = Some(a),
+            "start" | "stop" | "mute" | "resume" | "toggle-mute" | "show" | "quit" => args.action = Some(a),
             other => eprintln!("ignoring unknown argument '{other}'"),
         }
     }
@@ -60,19 +60,21 @@ fn main() {
 
 fn run_headless(args: Args) {
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    // Bind before loading the speech model: exiting with GPU drivers loaded can crash them.
+    let listener = match rt.block_on(server::bind()) {
+        Ok(l) => l,
+        Err(err) => {
+            eprintln!("{err:#}");
+            std::process::exit(1);
+        }
+    };
     let engine = Engine::new(true);
     engine.subscribe(|ev| match ev {
         Event::Line(l) => println!("[{}] {}: {}", l.clock, store::speaker(&l.src), l.text),
         Event::Stopped { id, lines } => eprintln!("stopped {id}: {lines} lines"),
         _ => {}
     });
-    let e = engine.clone();
-    rt.spawn(async move {
-        if let Err(err) = server::serve(e).await {
-            log::error!("{err:#}");
-            std::process::exit(1);
-        }
-    });
+    rt.spawn(server::serve_on(listener, engine.clone()));
     if !args.test_inputs.is_empty() {
         engine.start(Mode::Auto, "test", "", "test", &args.test_inputs).expect("start test meeting");
     }
