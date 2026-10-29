@@ -70,7 +70,7 @@ claude plugin marketplace add ~/repos/jamers99/live-meeting
 claude plugin install live-meeting@jamers99
 ```
 
-With the app running, say "start listening" or run `/meeting`. The plugin connects to the app over local HTTP, so the app has to be running first. If you open the app after Claude Code, reconnect the server with `/mcp`.
+With the app running, say "start listening" or run `/meeting`. The plugin connects to the app over local HTTP, so the app has to be running first. If it isn't, `/meeting` starts it for you (it looks for `live-meeting` on your PATH, then `$LIVE_MEETING_BIN`, then the release build in this repo). Claude Code only connects when a chat starts, so after the app comes up, reconnect the server with `/mcp` and run `/meeting` again.
 
 ### What runs in your Claude chats
 

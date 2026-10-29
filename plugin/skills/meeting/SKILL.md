@@ -29,10 +29,23 @@ Start listening, then act as a quiet assistant who has heard everything said so 
 2. Use any remaining words as the title. Don't ask for one.
 3. If you already know names or terms likely to come up (a calendar event's attendees, the
    project being discussed), pass them as `vocabulary`. Don't go looking just for this.
-4. Call `start_meeting` from the live-meeting tools. The tools are served by the Live Meeting
-   desktop app. If they're missing or the server can't be reached, tell the user to open the
-   Live Meeting app (it lives in the tray) and then reconnect the `live-meeting` server with
-   `/mcp`. Don't try to record any other way.
+4. Call `start_meeting` from the live-meeting tools. If the tools aren't in your list, they may
+   be deferred: load them with ToolSearch (query `live-meeting`) before deciding they're missing.
+   The tools are served by the Live Meeting desktop app, and Claude Code only connects to it
+   when a chat starts, so the usual cause of missing tools is that the app wasn't running yet.
+   Don't just tell the user to open it; fix that yourself:
+   1. Check with `curl -s -m 2 -H 'X-Live-Meeting: 1' http://127.0.0.1:${LIVE_MEETING_PORT:-47821}/api/status`.
+   2. If nothing answers, start the app in the background (it's a tray app and keeps running):
+      `nohup live-meeting >/dev/null 2>&1 &`. If `live-meeting` isn't on PATH, use
+      `$LIVE_MEETING_BIN`, or the release build in the repo this plugin was installed from
+      (`app/target/release/live-meeting`; `claude plugin marketplace list` shows where). On
+      Windows run `live-meeting.exe` instead. Then poll the status URL for up to ~15 seconds.
+      If it never answers, or no binary exists, tell the user the app needs to be built or
+      started (see the README) and stop.
+   3. Once the app answers but the tools are still missing, the chat connected before the app
+      was up. Ask the user to run `/mcp` and reconnect `live-meeting`, then run `/meeting`
+      again. That's the one step you can't do for them, so say it in one line.
+   Don't try to record any other way: the transcript only reaches you through the app's tools.
 5. Reply in one or two short lines: that it's listening (and whether it detected a call), and
    that they can just type questions. The app's window and red tray icon show it's
    recording, and they can mute or stop there. If the tool says the speech model is
