@@ -2,7 +2,7 @@
 name: meeting
 description: "This skill should be used when the user types /meeting or says \"start a meeting\", \"listen to this meeting\", \"start listening\", \"I'm in a call\", \"record this conversation\", \"listen in\", or \"transcribe this\". Starts live transcription of a call or an in-person conversation so Claude can answer questions about it while it's happening. Accepts an optional mode (\"room\" for mic only) and title.\n"
 metadata:
-  version: "0.4.0"
+  version: "0.4.1"
 # Registered only once this skill runs, then active for the rest of that session: chats
 # that never use /meeting run nothing. Sends the hook input (for its session_id) to the
 # Live Meeting app, which replies with new transcript lines, or nothing when idle.

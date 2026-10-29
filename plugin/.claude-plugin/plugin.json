@@ -1,6 +1,6 @@
 {
   "name": "live-meeting",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "Claude listens along to your meeting through the Live Meeting desktop app: transcribed locally, with a tray icon that always shows when it's recording.",
   "author": {
     "name": "James"

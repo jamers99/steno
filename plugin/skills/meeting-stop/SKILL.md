@@ -2,7 +2,7 @@
 name: meeting-stop
 description: "This skill should be used when the user types /meeting-stop or says \"stop the meeting\", \"stop listening\", \"meeting's over\", \"we're done\", or \"end the recording\" while a live meeting is being transcribed. Stops transcription and offers a recap.\n"
 metadata:
-  version: "0.4.0"
+  version: "0.4.1"
 ---
 
 # Stop a live meeting
