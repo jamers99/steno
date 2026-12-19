@@ -92,8 +92,10 @@ impl Sessions {
         // Don't skip a line cut in half: resume from the last complete one.
         let complete = buf.iter().rposition(|b| *b == b'\n').map(|i| i + 1).unwrap_or(0);
         self.scanned.insert(session.to_string(), from + complete as u64);
+        // Only a real tool call (`"name":"mcp__…"` in the log), not the name mentioned in text,
+        // where its quotes would be escaped.
         let tools = regex::bytes::Regex::new(
-            r"mcp__[A-Za-z0-9_-]*steno[A-Za-z0-9_-]*__(start_meeting|catch_up|meeting_status|read_transcript)").unwrap();
+            r#""name":"mcp__[A-Za-z0-9_-]*steno[A-Za-z0-9_-]*__(start_meeting|catch_up|meeting_status|read_transcript)""#).unwrap();
         tools.is_match(&buf[..complete])
     }
 }
@@ -382,8 +384,8 @@ mod tests {
     fn joins_on_skill_or_tool_use() {
         let mut s = Sessions::default();
         assert!(!s.joined("a", "what's the weather", None));
-        assert!(s.joined("b", "/steno STP board", None));
-        assert!(s.joined("c", " /plugin_steno_steno:steno room", None));
+        assert!(s.joined("b", "/steno:start STP board", None));
+        assert!(s.joined("c", " /plugin_steno_steno:start room", None));
         assert!(!s.joined("d", "tell me about /steno", None));
         assert!(s.joined("b", "anything", None)); // stays joined
         let dir = dirs::home_dir().unwrap().join(".claude").join("projects").join("steno-test");
@@ -391,6 +393,9 @@ mod tests {
         let log = dir.join(format!("{}.jsonl", std::process::id()));
         std::fs::write(&log, "{\"type\":\"user\"}\n").unwrap();
         assert!(!s.joined("e", "hi", log.to_str()));
+        // The tool's name in text (a shell command, a tool list) isn't a call.
+        std::fs::write(&log, "{\"content\":\"claude -p --allowedTools \\\"mcp__steno__meeting_status\\\"\"}\n").unwrap();
+        assert!(!s.joined("f", "hi", log.to_str()));
         std::fs::write(&log, "{\"type\":\"user\"}\n{\"name\":\"mcp__plugin_steno_steno__start_meeting\"}\n").unwrap();
         assert!(s.joined("e", "hi", log.to_str()));
         let _ = std::fs::remove_dir_all(&dir);
