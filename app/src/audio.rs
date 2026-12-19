@@ -51,7 +51,7 @@ mod linux {
     use std::process::{Child, ChildStdout, Command, Stdio};
 
     /// Our own capture processes, which hold the mic but aren't a call.
-    const OWN_CAPTURE: &[&str] = &["parec", "pacat", "pw-record", "pw-cat", "pw-loopback", "live-meeting"];
+    const OWN_CAPTURE: &[&str] = &["parec", "pacat", "pw-record", "pw-cat", "pw-loopback", "steno", "live-meeting"];
 
     fn which(cmd: &str) -> bool {
         std::env::var_os("PATH")
@@ -60,8 +60,8 @@ mod linux {
     }
 
     fn command(kind: Kind) -> Result<Command> {
-        let mic = std::env::var("LIVE_MEETING_MIC").ok();
-        let monitor = std::env::var("LIVE_MEETING_MONITOR").ok();
+        let mic = crate::store::env("MIC");
+        let monitor = crate::store::env("MONITOR");
         if which("parec") {
             let device = match kind {
                 Kind::Mic => mic.unwrap_or_else(|| "@DEFAULT_SOURCE@".into()),
@@ -226,14 +226,14 @@ mod windows_audio {
         pub fn open(kind: Kind) -> Result<Self> {
             let host = cpal::default_host();
             let device = match kind {
-                Kind::Mic => match std::env::var("LIVE_MEETING_MIC") {
-                    Ok(n) => find(host.input_devices()?, &n),
-                    Err(_) => host.default_input_device(),
+                Kind::Mic => match crate::store::env("MIC") {
+                    Some(n) => find(host.input_devices()?, &n),
+                    None => host.default_input_device(),
                 },
                 // Building an input stream on an output device gives WASAPI loopback.
-                Kind::Monitor => match std::env::var("LIVE_MEETING_MONITOR") {
-                    Ok(n) => find(host.output_devices()?, &n),
-                    Err(_) => host.default_output_device(),
+                Kind::Monitor => match crate::store::env("MONITOR") {
+                    Some(n) => find(host.output_devices()?, &n),
+                    None => host.default_output_device(),
                 },
             }
             .ok_or_else(|| anyhow::anyhow!("no {kind:?} device found"))?;

@@ -1,4 +1,5 @@
-//! Tray icon, window and notifications.
+//! Tray icon, window and notifications: the window app (`gui` feature), used on Windows,
+//! where there's no bar widget. It runs the same service in-process.
 //!
 //! The tray icon is grey when idle, red while recording and amber while muted, so
 //! it's always clear whether anything is being captured. Whenever recording starts,
@@ -13,9 +14,12 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, Tray
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent, Wry};
 use tauri_plugin_notification::NotificationExt;
 
+use serde_json::{Value, json};
+
 use crate::engine::{Engine, Event, Mode, Snapshot};
-use crate::store::{self, Line};
-use crate::{Args, parse_args, server};
+use crate::ops::{self, Caller};
+use crate::store::Line;
+use crate::server;
 
 struct Tray {
     icon: TrayIcon,
@@ -32,27 +36,42 @@ fn get_state(engine: State<Arc<Engine>>) -> Snapshot {
     engine.snapshot()
 }
 
-#[tauri::command]
-fn get_lines(engine: State<Arc<Engine>>) -> Vec<Line> {
-    engine.snapshot().meeting_id.map(|id| store::read_lines(&id)).unwrap_or_default()
+/// Runs an operation (ops.rs), the same ones the CLI, bar widget and Claude use.
+async fn op(engine: &Arc<Engine>, name: &'static str, args: Value) -> Result<Value, String> {
+    let e = engine.clone();
+    tauri::async_runtime::spawn_blocking(move || ops::call(&e, name, args, Caller::User))
+        .await.map_err(|e| e.to_string())?
+        .map(|o| o.data).map_err(|e| format!("{e:#}"))
 }
 
 #[tauri::command]
-fn start(engine: State<Arc<Engine>>, mode: String, title: String) -> Result<(), String> {
-    let mode = Mode::parse(&mode).map_err(|e| e.to_string())?;
-    engine.start(mode, &title, "", "you", &[]).map(|_| ()).map_err(|e| e.to_string())
+async fn get_lines(engine: State<'_, Arc<Engine>>) -> Result<Vec<Line>, String> {
+    let id = engine.snapshot().meeting_id;
+    Ok(id.map(|id| crate::store::read_lines(&id)).unwrap_or_default())
+}
+
+#[tauri::command]
+async fn start(engine: State<'_, Arc<Engine>>, mode: String, title: String) -> Result<(), String> {
+    let data = op(engine.inner(), "start", json!({ "mode": mode, "title": title })).await?;
+    match data["error"].as_str() {
+        Some(e) => Err(e.to_string()),
+        None => Ok(()),
+    }
 }
 
 #[tauri::command]
 async fn stop(engine: State<'_, Arc<Engine>>) -> Result<(), String> {
-    let e = engine.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || e.stop()).await.map_err(|e| e.to_string())?;
-    Ok(())
+    op(engine.inner(), "stop", Value::Null).await.map(|_| ())
 }
 
 #[tauri::command]
-fn set_muted(engine: State<Arc<Engine>>, muted: bool) {
-    engine.set_muted(muted);
+async fn set_muted(engine: State<'_, Arc<Engine>>, muted: bool) -> Result<(), String> {
+    op(engine.inner(), if muted { "mute" } else { "resume" }, Value::Null).await.map(|_| ())
+}
+
+#[tauri::command]
+async fn mark(engine: State<'_, Arc<Engine>>, tag: String) -> Result<(), String> {
+    op(engine.inner(), "mark", json!({ "tag": tag })).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -101,14 +120,14 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
     let start_stop = MenuItem::with_id(app, "start_stop", "Start listening", true, None::<&str>)?;
     let mute = MenuItem::with_id(app, "mute", "Mute", false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "Quit Live Meeting", true, None::<&str>)?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Steno Live", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&status, &sep, &start_stop, &mute, &show, &sep2, &quit_item])?;
     let engine = engine.clone();
     let icon = TrayIconBuilder::with_id("main")
         .icon(dot_icon([120, 120, 120], false))
-        .tooltip("Live Meeting — not recording")
+        .tooltip("Steno Live — not recording")
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
@@ -137,7 +156,7 @@ fn update_tray(tray: &Tray, s: &Snapshot) {
     }
     *tray.last.lock() = text.clone();
     let _ = tray.icon.set_icon(Some(dot_icon(rgb, bar)));
-    let _ = tray.icon.set_tooltip(Some(format!("Live Meeting — {text}")));
+    let _ = tray.icon.set_tooltip(Some(format!("Steno Live — {text}")));
     let _ = tray.status.set_text(&text);
     let active = s.status != "idle";
     let _ = tray.start_stop.set_text(if active { "Stop listening" } else { "Start listening" });
@@ -149,7 +168,7 @@ fn toggle_recording(engine: &Arc<Engine>) {
     let e = engine.clone();
     std::thread::spawn(move || {
         if e.snapshot().status == "idle" {
-            if let Err(err) = e.start(Mode::Auto, "", "", "you", &[]) {
+            if let Err(err) = e.start(Mode::Auto, "", "", "you", &[], false) {
                 log::warn!("{err}");
             }
         } else {
@@ -206,26 +225,6 @@ fn notify(app: &AppHandle, title: &str, body: &str) {
     let _ = app.notification().builder().title(title).body(body).show();
 }
 
-/// Actions from the command line, e.g. a keyboard shortcut running `live-meeting toggle-mute`.
-fn handle_action(app: &AppHandle, action: &str) {
-    let engine = app.state::<Arc<Engine>>().inner().clone();
-    match action {
-        "start" if engine.snapshot().status == "idle" => toggle_recording(&engine),
-        "stop" if engine.snapshot().status != "idle" => toggle_recording(&engine),
-        "mute" | "resume" | "toggle-mute" => {
-            let muted = match action {
-                "mute" => true,
-                "resume" => false,
-                _ => engine.snapshot().status != "muted",
-            };
-            std::thread::spawn(move || engine.set_muted(muted));
-        }
-        "show" => show_window(app),
-        "quit" => quit(app),
-        _ => {}
-    }
-}
-
 fn quit(app: &AppHandle) {
     let (engine, app) = (app.state::<Arc<Engine>>().inner().clone(), app.clone());
     std::thread::spawn(move || {
@@ -236,19 +235,19 @@ fn quit(app: &AppHandle) {
 
 // ---------------------------------------------------------------- app
 
-pub fn run(args: Args) {
+pub fn run(background: bool) {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
-            let a = parse_args(argv.into_iter().skip(1));
-            handle_action(app, a.action.as_deref().unwrap_or("show"));
-        }))
+        // Opening the app again shows the window. (Commands like `steno mute` talk to the
+        // service over HTTP instead, see cli.rs.)
+        .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| show_window(app)))
         .plugin(tauri_plugin_notification::init())
-        .invoke_handler(tauri::generate_handler![get_state, get_lines, start, stop, set_muted, mcp_url])
+        .invoke_handler(tauri::generate_handler![get_state, get_lines, start, stop, set_muted, mark, mcp_url])
         .setup(move |app| {
             let handle = app.handle().clone();
-            // Created here, after the single-instance check: a second launch (e.g. `live-meeting
-            // toggle-mute`) hands its arguments over and exits before touching the GPU.
-            let engine = Engine::new(true);
+            // Created here, after the single-instance check: a second launch hands over and
+            // exits before touching the GPU.
+            let engine = Engine::new(false);
+            engine.recover();
             app.manage(engine.clone());
             app.manage(build_tray(&handle, &engine)?);
 
@@ -257,32 +256,34 @@ pub fn run(args: Args) {
                 Event::State => {
                     let s = h.state::<Arc<Engine>>().snapshot();
                     update_tray(&h.state::<Tray>(), &s);
-                    let _ = h.emit("lm-state", s);
+                    let _ = h.emit("steno-state", s);
                 }
                 Event::Line(line) => {
-                    let _ = h.emit("lm-line", line);
+                    let _ = h.emit("steno-line", line);
                 }
                 Event::Started { by } => {
                     show_window(&h);
                     let who = if by == "you" { "Recording started" } else { &format!("{by} started recording") };
-                    notify(&h, who, "Live Meeting is transcribing what it hears. Mute or stop from the tray.");
+                    notify(&h, who, "Steno Live is transcribing what it hears. Mute or stop from the tray.");
                 }
-                Event::Stopped { lines, .. } => notify(&h, "Recording stopped", &format!("{lines} lines saved.")),
+                Event::Stopped { lines, .. } => {
+                    notify(&h, "Recording stopped", &format!("The transcript has {lines} lines (saved as it was heard)."))
+                }
+                Event::Recovered { title, lines, .. } => notify(&h, "Recovered an interrupted meeting",
+                    &format!("{}: {lines} more lines transcribed from the saved audio.",
+                             if title.is_empty() { "Untitled" } else { title })),
             });
 
             let (e, h) = (engine.clone(), handle.clone());
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = server::serve(e).await {
                     log::error!("{err:#}");
-                    notify(&h, "Live Meeting can't serve Claude", &format!("{err:#}"));
+                    notify(&h, "Steno Live can't serve Claude", &format!("{err:#}"));
                 }
             });
 
-            if !args.background {
+            if !background {
                 show_window(&handle);
-            }
-            if let Some(a) = &args.action {
-                handle_action(&handle, a);
             }
             Ok(())
         })
@@ -294,7 +295,7 @@ pub fn run(args: Args) {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building Live Meeting")
+        .expect("error while building Steno Live")
         .run(|_app, ev| {
             if let RunEvent::ExitRequested { api, code: None, .. } = ev {
                 api.prevent_exit();

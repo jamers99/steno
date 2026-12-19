@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Live Meeting",
-  "version": "0.3.0",
-  "identifier": "dev.jamers99.livemeeting",
+  "productName": "Steno Live",
+  "version": "0.5.0",
+  "identifier": "dev.jamers99.steno",
   "build": {
     "frontendDist": "ui"
   },
@@ -11,7 +11,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Live Meeting",
+        "title": "Steno Live",
         "width": 440,
         "height": 620,
         "minWidth": 340,
@@ -26,7 +26,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "shortDescription": "Local meeting transcription for Claude",
+    "shortDescription": "Real-time meeting transcription for Claude",
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.png", "icons/icon.ico"]
   }
 }

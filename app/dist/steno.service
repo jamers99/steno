@@ -1,0 +1,17 @@
+# Steno Live as a systemd user service. `steno install` writes this to
+# ~/.config/systemd/user/steno.service with the binary's path filled in.
+[Unit]
+Description=Steno Live: real-time meeting transcription for Claude
+After=pipewire.service pipewire-pulse.service
+Wants=pipewire-pulse.service
+
+[Service]
+ExecStart=@BIN@ serve
+Restart=on-failure
+RestartSec=3
+# Let a meeting in progress finish transcribing its last words before stopping.
+TimeoutStopSec=90
+Environment=RUST_LOG=info,rmcp=warn
+
+[Install]
+WantedBy=default.target
