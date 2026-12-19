@@ -1,0 +1,16 @@
+{
+  "description": "Attaches what was just said in the meeting to each message, in chats that follow it (that used /steno:start or the meeting tools). The Steno Live service decides; other chats get nothing, and nothing happens when it isn't running.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -sf -m 1 -H 'X-Steno: 1' -H 'Content-Type: application/json' --data-binary @- \"http://127.0.0.1:${STENO_PORT:-47821}/api/hook?minutes=${STENO_HOOK_MINUTES:-5}\" || true",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Live Meeting with Vulkan GPU support, without installing anything system-wide.
+# Build Steno Live with Vulkan GPU support, without installing anything system-wide.
 #
 # Running the GPU build only needs a Vulkan driver (part of every modern GPU driver).
 # Building it also needs the Vulkan C headers; if they aren't installed, this fetches

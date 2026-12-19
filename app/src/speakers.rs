@@ -514,4 +514,30 @@ mod tests {
         assert_eq!(out[2].as_deref(), Some("S2"));
         assert_eq!(out[4], None);
     }
+
+    #[test]
+    fn agglomerate_keeps_a_mixed_window_from_joining_two_voices() {
+        let a = normalize(vec![1.0, 0.0, 0.0]);
+        let b = normalize(vec![0.0, 1.0, 0.0]);
+        let mixed = normalize(vec![1.0, 1.0, 0.0]); // half of each: 0.71 to both
+        let items = vec![Some(mixed), Some(a.clone()), Some(a.clone()), Some(b.clone()), Some(b), None, Some(a)];
+        let out = agglomerate(&items, 0.5);
+        assert_eq!(out[1], out[2]);
+        assert_eq!(out[1], out[6]);
+        assert_eq!(out[3], out[4]);
+        assert_ne!(out[1], out[3]);
+        assert_eq!(out[5], None);
+    }
+
+    #[test]
+    fn words_follow_the_turn_they_were_said_in() {
+        use crate::speech::Piece;
+        let turns = vec![Turn { start: 0.0, end: 2.0, embedding: None }, Turn { start: 2.0, end: 5.0, embedding: None }];
+        let who = vec!["S1".to_string(), "S2".to_string()];
+        let w = |s: f64, e: f64, t: &str| Piece { start: s, end: e, text: t.into() };
+        let out = split_words(&turns, &who, &[w(0.1, 0.5, "Hi"), w(0.6, 1.5, "there."), w(2.1, 2.6, "Hello"), w(2.7, 3.0, "back.")]);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].2.as_str(), out[0].3.as_str()), ("S1", "Hi there."));
+        assert_eq!((out[1].2.as_str(), out[1].3.as_str()), ("S2", "Hello back."));
+    }
 }

@@ -24,6 +24,7 @@ mod ops;
 mod server;
 mod speakers;
 mod speech;
+mod state_file;
 mod store;
 
 use engine::{Engine, Event, Mode};
@@ -108,11 +109,21 @@ fn serve(args: &[String]) -> i32 {
     log::info!("Steno Live {} — data in {}", env!("CARGO_PKG_VERSION"), store::data_dir().display());
     let engine = Engine::new(preload);
     let testing = !test_inputs.is_empty();
+    let state_changed = state_file::start(engine.clone());
     engine.subscribe(move |ev| match ev {
-        Event::Line(l) if testing => println!("{}", store::format_line(l, &store::Names::new())),
-        Event::Stopped { id, lines } => log::info!("stopped {id}: {lines} lines"),
-        Event::Recovered { id, lines, .. } => log::info!("recovered {id}: {lines} more lines"),
-        _ => {}
+        Event::Line(l) if testing => {
+            state_changed();
+            println!("{}", store::format_line(l, &store::Names::new()))
+        }
+        Event::Stopped { id, lines } => {
+            state_changed();
+            log::info!("stopped {id}: {lines} lines")
+        }
+        Event::Recovered { id, lines, .. } => {
+            state_changed();
+            log::info!("recovered {id}: {lines} more lines")
+        }
+        Event::Line(_) | Event::State | Event::Started { .. } => state_changed(),
     });
     engine.recover();
     rt.spawn(server::serve_on(listener, engine.clone()));
@@ -162,5 +173,6 @@ fn serve(args: &[String]) -> i32 {
     });
     log::info!("shutting down");
     engine.stop();
+    state_file::remove();
     0
 }

@@ -4,9 +4,9 @@
   "description": "James's Claude Code plugins.",
   "plugins": [
     {
-      "name": "live-meeting",
+      "name": "steno",
       "source": "./plugin",
-      "description": "Claude listens along to your meeting through the Live Meeting desktop app, transcribed locally."
+      "description": "Steno Live: real-time meeting transcription for Claude, on your computer. Adds what was just said to each message while you follow a meeting."
     }
   ]
 }

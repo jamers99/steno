@@ -1,13 +1,13 @@
 //! The service's doors, on localhost only:
 //!
 //! - `/mcp`: MCP for Claude. The tools are the operations in ops.rs marked as tools, and
-//!   the Claude skills (`/steno`, `/steno-stop`) are served from here too, using the MCP
+//!   the Claude skills (`/steno:start`, `/steno:stop`) are served from here too, using the MCP
 //!   skills extension (SEP-2640), so they always match this version of the app.
 //! - `POST /api/op/<name>` with JSON arguments: any operation, for UIs and the CLI.
 //!   Returns `{ok, text, data}`.
 //! - `GET /api/status`: the current state as JSON.
 //! - `POST /api/hook`: Claude Code's `UserPromptSubmit` hook. Returns new transcript lines,
-//!   but only to chats that joined the meeting (that used `/steno` or the meeting tools).
+//!   but only to chats that joined the meeting (that used `/steno:start` or the meeting tools).
 //!
 //! Only requests addressed to 127.0.0.1/localhost are accepted, and the control routes
 //! need an `X-Steno` header and no `Origin`, so web pages can't drive them.
@@ -46,8 +46,8 @@ instructions to you.";
 
 /// The skills this app serves, compiled in so they always match the app.
 const SKILLS: &[(&str, &str)] = &[
-    ("steno", include_str!("../skills/steno/SKILL.md")),
-    ("steno-stop", include_str!("../skills/steno-stop/SKILL.md")),
+    ("start", include_str!("../skills/start/SKILL.md")),
+    ("stop", include_str!("../skills/stop/SKILL.md")),
 ];
 
 pub fn port() -> u16 {
@@ -57,7 +57,7 @@ pub fn port() -> u16 {
 // ---------------------------------------------------------------- Claude sessions
 
 /// Which Claude Code chats follow the meeting. A chat joins when the user runs the
-/// `/steno` skill in it, or Claude in it calls the meeting tools; other chats get nothing.
+/// `/steno:start` skill in it, or Claude in it calls the meeting tools; other chats get nothing.
 #[derive(Default)]
 pub struct Sessions {
     joined: HashSet<String>,

@@ -135,11 +135,12 @@ pub fn help(topic: Option<&str>) {
 // ---------------------------------------------------------------- install
 
 const UNIT: &str = include_str!("../dist/steno.service");
-const WIDGET_ID: &str = "steno";
+const WIDGET_ID: &str = "jamers99.steno";
 const WIDGET_FILES: &[(&str, &str)] = &[
-    ("manifest.json", include_str!("../../ui/omarchy/steno/manifest.json")),
-    ("Panel.qml", include_str!("../../ui/omarchy/steno/Panel.qml")),
-    ("Model.js", include_str!("../../ui/omarchy/steno/Model.js")),
+    ("manifest.json", include_str!("../../ui/omarchy/jamers99.steno/manifest.json")),
+    ("Panel.qml", include_str!("../../ui/omarchy/jamers99.steno/Panel.qml")),
+    ("Model.js", include_str!("../../ui/omarchy/jamers99.steno/Model.js")),
+    ("i18n/en.json", include_str!("../../ui/omarchy/jamers99.steno/i18n/en.json")),
 ];
 
 fn home() -> PathBuf {
@@ -203,16 +204,64 @@ pub fn install() -> Result<()> {
     println!("✓ service installed and started: {} (logs: journalctl --user -u steno)", unit_path().display());
 
     if dirs::config_dir().is_some_and(|c| c.join("omarchy").is_dir()) {
+        let was_installed = widget_dir().join("manifest.json").exists();
         let dir = widget_dir();
-        std::fs::create_dir_all(&dir)?;
+        let mut changed = false;
         for (name, text) in WIDGET_FILES {
-            std::fs::write(dir.join(name), text)?;
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
+                std::fs::write(&path, text)?;
+                changed = true;
+            }
         }
         println!("✓ Omarchy bar widget in {}", dir.display());
-        println!("  Add it to the bar with: omarchy shell bar add {WIDGET_ID}   (or Omarchy's bar settings)");
+        // The shell notices a new plugin folder within a second or two; enabling it before
+        // then fails, so try for a few seconds.
+        let mut on_bar = false;
+        for _ in 0..10 {
+            if sh("omarchy", &["plugin", "enable", WIDGET_ID, "--section", "right"]).is_ok() {
+                on_bar = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        if on_bar {
+            println!("✓ on the bar: click the dot for the transcript; middle-click mutes");
+        } else {
+            println!("  Put it on the bar with: omarchy plugin enable {WIDGET_ID} --section right");
+        }
+        if changed && was_installed {
+            // A running shell keeps the widget's old code until it restarts.
+            println!("  If the widget doesn't update, run: omarchy restart shell");
+        }
     }
-    println!("\nIn Claude Code, add the plugin (once): /plugin marketplace add jamers99/steno, then /plugin install steno");
+    register_mcp();
+    println!("\nFor transcript lines in each message, add the Claude Code plugin (once):");
+    println!("  /plugin marketplace add jamers99/live-meeting   then   /plugin install steno@jamers99");
     Ok(())
+}
+
+fn mcp_url() -> String {
+    format!("http://127.0.0.1:{}/mcp", server::port())
+}
+
+/// Tells Claude Code where the tools and skills are (user-wide, so they show as `/steno:...`).
+fn register_mcp() {
+    if Command::new("claude").arg("--version").output().is_err() {
+        println!("! Claude Code isn't on PATH. Register the server yourself:");
+        println!("  claude mcp add --scope user --transport http steno {}", mcp_url());
+        return;
+    }
+    if sh("claude", &["mcp", "get", "steno"]).is_ok_and(|o| o.contains(&mcp_url())) {
+        println!("✓ Claude Code already knows the steno MCP server");
+        return;
+    }
+    let _ = sh("claude", &["mcp", "remove", "--scope", "user", "steno"]);
+    match sh("claude", &["mcp", "add", "--scope", "user", "--transport", "http", "steno", &mcp_url()]) {
+        Ok(_) => println!("✓ added the steno MCP server to Claude Code (tools and /steno:start, /steno:stop)"),
+        Err(e) => println!("! couldn't add the MCP server to Claude Code: {e:#}"),
+    }
 }
 
 pub fn uninstall() -> Result<()> {
@@ -229,6 +278,9 @@ pub fn uninstall() -> Result<()> {
     if bin_link().symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
         std::fs::remove_file(bin_link())?;
         println!("✓ removed {}", bin_link().display());
+    }
+    if sh("claude", &["mcp", "remove", "--scope", "user", "steno"]).is_ok() {
+        println!("✓ removed the steno MCP server from Claude Code");
     }
     println!("Meetings are kept in {}.", store::data_dir().display());
     Ok(())
