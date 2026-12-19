@@ -369,6 +369,11 @@ fn is_integrated(name: &str) -> bool {
     !discrete.iter().any(|d| n.contains(d)) && integrated.iter().any(|i| n.contains(i))
 }
 
+/// Whisper's prompt: the vocabulary, then what was said just before.
+pub fn prompt(vocabulary: &str, context: &str) -> String {
+    [vocabulary, context].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+}
+
 /// Whisper prompt biasing recognition towards names and terms likely to come up.
 pub fn vocabulary_prompt(per_meeting: &str) -> String {
     let mut terms: Vec<String> = vec![];

@@ -43,7 +43,7 @@ pub fn start(engine: Arc<Engine>) -> impl Fn() + Send + Sync + 'static {
             }
             // Progress (model download, improving a transcript) changes without events.
             let busy = s.finalizing.is_some() || !s.recovering.is_empty()
-                || matches!(s.model_status.as_str(), "downloading" | "loading");
+                || s.model_loading();
             let wait = if busy { Duration::from_secs(1) } else { Duration::from_secs(3600) };
             match rx.recv_timeout(wait) {
                 Ok(()) => {

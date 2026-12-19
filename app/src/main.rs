@@ -36,7 +36,7 @@ fn main() {
     let rest = argv.get(1..).unwrap_or_default();
     let code = match argv.first().map(String::as_str) {
         None => default_action(),
-        Some("serve" | "--headless") => serve(rest),
+        Some("serve") => serve(rest),
         Some("help" | "--help" | "-h") => {
             cli::help(rest.first().map(String::as_str));
             0
@@ -48,7 +48,7 @@ fn main() {
         Some("install") => report(cli::install()),
         Some("uninstall") => report(cli::uninstall()),
         #[cfg(feature = "gui")]
-        Some("gui" | "--background" | "show") => {
+        Some("gui") => {
             gui::run(argv.iter().any(|a| a == "--background"));
             0
         }
@@ -110,20 +110,14 @@ fn serve(args: &[String]) -> i32 {
     let engine = Engine::new(preload);
     let testing = !test_inputs.is_empty();
     let state_changed = state_file::start(engine.clone());
-    engine.subscribe(move |ev| match ev {
-        Event::Line(l) if testing => {
-            state_changed();
-            println!("{}", store::format_line(l, &store::Names::new()))
+    engine.subscribe(move |ev| {
+        state_changed();
+        match ev {
+            Event::Line(l) if testing => println!("{}", store::format_line(l, &store::Names::new())),
+            Event::Stopped { id, lines } => log::info!("stopped {id}: {lines} lines"),
+            Event::Recovered { id, lines, .. } => log::info!("recovered {id}: {lines} more lines"),
+            _ => {}
         }
-        Event::Stopped { id, lines } => {
-            state_changed();
-            log::info!("stopped {id}: {lines} lines")
-        }
-        Event::Recovered { id, lines, .. } => {
-            state_changed();
-            log::info!("recovered {id}: {lines} more lines")
-        }
-        Event::Line(_) | Event::State | Event::Started { .. } => state_changed(),
     });
     engine.recover();
     rt.spawn(server::serve_on(listener, engine.clone()));

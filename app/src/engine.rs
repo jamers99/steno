@@ -81,7 +81,7 @@ pub struct Progress {
     pub progress: f32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub status: &'static str, // idle | recording | muted
     pub model_status: String, // unloaded | downloading | loading | ready | failed
@@ -108,6 +108,29 @@ pub struct Snapshot {
     pub finalizing: Option<Progress>,
     /// The most recent meeting, if it was cut short by a crash and can be continued.
     pub resumable: Option<String>,
+}
+
+impl Snapshot {
+    pub fn model_loading(&self) -> bool {
+        matches!(self.model_status.as_str(), "downloading" | "loading")
+    }
+}
+
+/// Where a source's audio comes from: a device, or (tests) a WAV file with its own label.
+enum Input {
+    Device(Kind),
+    File(String, String),
+}
+
+impl Input {
+    /// The name its audio is saved under.
+    fn name(&self) -> String {
+        match self {
+            Input::Device(Kind::Mic) => "mic".into(),
+            Input::Device(_) => "monitor".into(),
+            Input::File(label, _) => label.clone(),
+        }
+    }
 }
 
 struct SourceHandle {
@@ -219,17 +242,32 @@ pub fn started_at(meta: &serde_json::Map<String, serde_json::Value>) -> DateTime
         .unwrap_or_else(|_| Local::now())
 }
 
-/// The transcript label for audio from an archived source, in a meeting whose meta is `meta`.
-pub fn label_for_source(source: &str, meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
-    let mode = store::meta_str(meta, "mode");
-    let in_call = meta.get("in_call").and_then(|v| v.as_bool()).unwrap_or(false);
+/// The transcript label for audio from a source ("mic", "monitor", or a test input's own
+/// label). None: drop it (speaker audio outside a call is music, videos...).
+pub fn label_for(source: &str, mode: Mode, in_call: bool) -> Option<String> {
+    let in_call = mode == Mode::Call || (mode == Mode::Auto && in_call);
     match source {
-        "mic" if mode == "room" || (mode == "auto" && !in_call) => Some("room".into()),
-        "mic" => Some("me".into()),
-        "monitor" if mode == "call" || in_call => Some("remote".into()),
-        "monitor" => None,
-        other => Some(other.to_string()),
+        "mic" => Some(if in_call { "me" } else { "room" }.into()),
+        "monitor" => in_call.then(|| "remote".into()),
+        test => Some(test.into()),
     }
+}
+
+/// The label for an archived source of a finished meeting.
+pub fn label_in(source: &str, meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    let mode = Mode::parse(&store::meta_str(meta, "mode")).unwrap_or(Mode::Auto);
+    label_for(source, mode, meta.get("in_call").and_then(|v| v.as_bool()).unwrap_or(false))
+}
+
+/// A transcript line spoken from `start` to `end` seconds into the meeting.
+pub fn spoken(started: DateTime<Local>, src: &str, start: f64, end: f64, speaker: Option<String>, text: String) -> Line {
+    Line { offset: round1(start), end: Some(round1(end)), clock: clock_at(started, start), src: src.into(), speaker, text }
+}
+
+/// The last `n` characters of `s`.
+pub fn tail(s: &str, n: usize) -> String {
+    let skip = s.chars().count().saturating_sub(n);
+    s.chars().skip(skip).collect()
 }
 
 impl Engine {
@@ -282,21 +320,9 @@ impl Engine {
             device,
             model: name,
             pending: self.pending.load(Ordering::Relaxed),
-            meeting_id: None,
-            meeting_dir: None,
-            title: None,
-            mode: None,
-            in_call: false,
-            call_app: None,
-            started_by: None,
-            started_at: None,
-            elapsed_secs: 0,
-            lines: 0,
-            stats: Stats::default(),
-            error: None,
             recovering,
             finalizing,
-            resumable: None,
+            ..Default::default()
         };
         match m.as_ref() {
             Some(m) => {
@@ -322,6 +348,11 @@ impl Engine {
             }
         }
         s
+    }
+
+    /// The meeting being recorded, without the rest of the snapshot.
+    pub fn meeting_id(&self) -> Option<String> {
+        self.meeting.lock().as_ref().map(|m| m.id.clone())
     }
 
     fn save_meta(&self, m: &Meeting, extra: serde_json::Value) {
@@ -402,7 +433,7 @@ impl Engine {
                 m.sources = self.open_sources(&m);
             } else {
                 for (label, path) in test_inputs {
-                    m.sources.push(self.spawn_source(None, Some(label.clone()), Some(path.clone()), m.elapsed(), &m.id));
+                    m.sources.push(self.spawn_source(Input::File(label.clone(), path.clone()), m.elapsed(), &m.id));
                 }
             }
             if mode == Mode::Auto && test_inputs.is_empty() {
@@ -422,7 +453,7 @@ impl Engine {
 
     fn open_sources(self: &Arc<Self>, m: &Meeting) -> Vec<SourceHandle> {
         let kinds: &[Kind] = if m.mode == Mode::Room { &[Kind::Mic] } else { &[Kind::Mic, Kind::Monitor] };
-        kinds.iter().map(|&k| self.spawn_source(Some(k), None, None, m.elapsed(), &m.id)).collect()
+        kinds.iter().map(|&k| self.spawn_source(Input::Device(k), m.elapsed(), &m.id)).collect()
     }
 
     /// Mute stops capture entirely (the mic is released); unmute starts it again.
@@ -541,28 +572,23 @@ impl Engine {
         let mut added = 0;
         let mut last_end = lines.last().and_then(|l| l.end).unwrap_or(0.0);
         for source in archive::sources(id) {
-            let Some(label) = label_for_source(&source, &meta) else { continue };
+            let Some(label) = label_in(&source, &meta) else { continue };
             // Where live transcription of this source got to.
             let done = lines.iter().filter(|l| l.src == label).filter_map(|l| l.end).fold(0.0, f64::max);
             last_end = last_end.max(archive::duration(id, &source));
-            let mut seg = Segmenter::new(MAX_SEGMENT_SECS);
             let mut segments = vec![];
-            archive::stream(id, &source, done, FRAME, |offset, frame| {
-                if let Some(s) = seg.push(offset, frame) {
-                    segments.push(s);
-                }
-                true
+            archive::utterances(id, &source, done, MAX_SEGMENT_SECS, |o, a| {
+                segments.push((o, a));
+                Ok(())
             })?;
-            segments.extend(seg.finish());
             log::info!("{id}: recovering {} utterances of {source} after {done:.0}s", segments.len());
             let (tx, rx) = unbounded();
             for (offset, audio) in segments {
                 let (id, label, prompt, tracker, tx) = (id.to_string(), label.clone(), prompt.clone(), tracker.clone(), tx.clone());
                 self.run_task(Box::new(move |e: &Engine, models: &mut Models| {
-                    let speaker_id = speakers::enabled() && label != "me";
                     let mut tr = tracker.lock();
                     let lines = e.transcribe_segment(models, started, &label, offset, &audio, &prompt,
-                                                     if speaker_id { Some(&mut tr) } else { None });
+                                                     speakers::wanted(&label).then_some(&mut *tr));
                     let lines = lines.unwrap_or_default();
                     for l in &lines {
                         store::append_line(&id, l);
@@ -583,24 +609,22 @@ impl Engine {
 
     // --- sources
 
-    fn spawn_source(self: &Arc<Self>, kind: Option<Kind>, label: Option<String>, test_file: Option<String>,
-                    base_offset: f64, meeting: &str) -> SourceHandle {
+    fn spawn_source(self: &Arc<Self>, input: Input, base_offset: f64, meeting: &str) -> SourceHandle {
         let stop = Arc::new(AtomicBool::new(false));
         let (e, s, mid) = (self.clone(), stop.clone(), meeting.to_string());
         let thread = std::thread::Builder::new()
-            .name(format!("src-{}", label.clone().unwrap_or_else(|| format!("{kind:?}"))))
+            .name(format!("src-{}", input.name()))
             .spawn(move || {
-                let is_test = test_file.is_some();
-                if let Err(err) = e.run_source(kind, label.as_deref(), test_file.as_deref(), base_offset, &mid, &s) {
+                if let Err(err) = e.run_source(&input, base_offset, &mid, &s) {
                     if !s.load(Ordering::SeqCst) {
                         log::error!("capture failed: {err:#}");
                         if let Some(m) = e.meeting.lock().as_mut().filter(|m| m.id == mid) {
-                            m.error = Some(format!("{}: {err:#}", label.as_deref().unwrap_or(&format!("{kind:?}"))));
+                            m.error = Some(format!("{}: {err:#}", input.name()));
                         }
                         e.emit(Event::State);
                     }
                 }
-                if is_test {
+                if matches!(input, Input::File(..)) {
                     e.test_source_done(&mid);
                 }
             })
@@ -608,23 +632,18 @@ impl Engine {
         SourceHandle { stop, thread: Some(thread) }
     }
 
-    fn run_source(&self, kind: Option<Kind>, label: Option<&str>, test_file: Option<&str>, base_offset: f64,
-                  meeting: &str, stop: &AtomicBool) -> Result<()> {
-        let source_name = match (label, kind) {
-            (Some(l), _) => l.to_string(),
-            (None, Some(Kind::Mic)) => "mic".into(),
-            _ => "monitor".into(),
-        };
-        let mut writer = AudioWriter::new(meeting, &source_name, base_offset);
+    fn run_source(&self, input: &Input, base_offset: f64, meeting: &str, stop: &AtomicBool) -> Result<()> {
+        let source = input.name();
+        let mut writer = AudioWriter::new(meeting, &source, base_offset);
         let mut seg = Segmenter::new(MAX_SEGMENT_SECS);
 
-        let mut reader: Box<dyn FnMut(&mut [f32]) -> Result<bool>> = match test_file {
-            Some(path) => {
+        let mut reader: Box<dyn FnMut(&mut [f32]) -> Result<bool>> = match input {
+            Input::File(_, path) => {
                 let mut wav = hound::WavReader::open(path)?;
                 let spec = wav.spec();
                 anyhow::ensure!(spec.sample_rate == RATE && spec.channels == 1 && spec.bits_per_sample == 16,
                                 "test input must be 16 kHz mono 16-bit WAV");
-                let samples: Vec<f32> = wav.samples::<i16>().filter_map(|s| s.ok()).map(|s| s as f32 / 32768.0).collect();
+                let samples: Vec<f32> = wav.samples::<i16>().filter_map(|s| s.ok()).map(audio::sample).collect();
                 let speed: f64 = store::env_f64("TEST_SPEED", 1.0);
                 let mut pos = 0;
                 Box::new(move |out: &mut [f32]| {
@@ -637,8 +656,8 @@ impl Engine {
                     Ok(true)
                 })
             }
-            None => {
-                let mut cap = audio::open_capture(kind.unwrap())?;
+            Input::Device(kind) => {
+                let mut cap = audio::open_capture(*kind)?;
                 Box::new(move |out: &mut [f32]| cap.read(out))
             }
         };
@@ -651,12 +670,12 @@ impl Engine {
             }
             writer.write(&frame);
             if let Some((offset, audio)) = seg.push(base_offset + frame_idx as f64 * FRAME_SEC, &frame) {
-                self.enqueue(meeting, kind, label, offset, audio);
+                self.enqueue(meeting, &source, offset, audio);
             }
             frame_idx += 1;
         }
         if let Some((offset, audio)) = seg.finish() {
-            self.enqueue(meeting, kind, label, offset, audio);
+            self.enqueue(meeting, &source, offset, audio);
         }
         Ok(())
     }
@@ -671,17 +690,10 @@ impl Engine {
         }
     }
 
-    fn enqueue(&self, meeting: &str, kind: Option<Kind>, label: Option<&str>, offset: f64, audio: Vec<f32>) {
+    fn enqueue(&self, meeting: &str, source: &str, offset: f64, audio: Vec<f32>) {
         let slot = self.meeting.lock();
         let Some(m) = slot.as_ref().filter(|m| m.id == meeting) else { return };
-        let label = match (label, kind) {
-            (Some(l), _) => l.to_string(),
-            _ if m.mode == Mode::Room => "room".into(),
-            (None, Some(Kind::Mic)) => if m.in_call { "me".into() } else { "room".into() },
-            // Speaker audio outside a call is music, videos...
-            (None, _) if !m.in_call => return,
-            _ => "remote".into(),
-        };
+        let Some(label) = label_for(source, m.mode, m.in_call) else { return };
         self.pending.fetch_add(1, Ordering::SeqCst);
         let _ = self.live.send(Msg::Job(Job { meeting: m.id.clone(), started: m.started, label, offset, audio }));
         drop(slot);
@@ -825,10 +837,7 @@ impl Engine {
     #[allow(clippy::too_many_arguments)]
     pub fn transcribe_segment(&self, models: &mut Models, started: DateTime<Local>, label: &str, offset: f64,
                               audio: &[f32], prompt: &str, tracker: Option<&mut Tracker>) -> Result<Vec<Line>> {
-        if models.transcriber.is_none() {
-            self.ensure_transcriber(models);
-        }
-        models.last_used = Some(Instant::now());
+        self.ensure_transcriber(models);
         let t = models.transcriber.as_mut()
             .ok_or_else(|| anyhow::anyhow!(self.model.lock().error.clone().unwrap_or_else(|| "no speech model".into())))?;
         let pieces = t.transcribe_pieces(audio, prompt, true, tracker.is_some())?;
@@ -837,8 +846,7 @@ impl Engine {
         }
         let end = audio.len() as f64 / RATE as f64;
         let Some(tr) = tracker else {
-            return Ok(vec![Line { offset: round1(offset), end: Some(round1(offset + end)), clock: clock_at(started, offset),
-                                  src: label.to_string(), speaker: None, text: speech::join(&pieces) }]);
+            return Ok(vec![spoken(started, label, offset, offset + end, None, speech::join(&pieces))]);
         };
         let turns = match models.embedder() {
             Some(e) => speakers::turns(e, audio),
@@ -847,14 +855,13 @@ impl Engine {
         let who: Vec<String> = turns.iter()
             .map(|t| tr.assign(label, t.embedding.as_deref(), offset + t.start, offset + t.end))
             .collect();
-        Ok(speakers::split_words(&turns, &who, &pieces).into_iter().map(|(start, stop, speaker, text)| Line {
-            offset: round1(offset + start), end: Some(round1(offset + stop)), clock: clock_at(started, offset + start),
-            src: label.to_string(), speaker: Some(speaker), text,
-        }).collect())
+        Ok(speakers::split_words(&turns, &who, &pieces).into_iter()
+            .map(|(start, stop, speaker, text)| spoken(started, label, offset + start, offset + stop, Some(speaker), text))
+            .collect())
     }
 
     fn process(&self, models: &mut Models, job: Job) {
-        let speaker_id = speakers::enabled() && job.label != "me";
+        let speaker_id = speakers::wanted(&job.label);
         // Who's speaking is worked out outside the meeting lock, on a copy of the speakers
         // heard so far (a few small vectors).
         let (prompt, mut tracker) = {
@@ -862,8 +869,7 @@ impl Engine {
             match slot.as_mut().filter(|m| m.id == job.meeting) {
                 Some(m) => {
                     m.stats.heard += 1;
-                    let prompt = [m.prompt.as_str(), m.last_text.get(&job.label).map(|s| s.as_str()).unwrap_or("")]
-                        .iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ");
+                    let prompt = speech::prompt(&m.prompt, m.last_text.get(&job.label).map_or("", |s| s.as_str()));
                     (prompt, speaker_id.then(|| m.tracker.clone()))
                 }
                 None => (String::new(), None),
@@ -908,15 +914,13 @@ impl Engine {
                 lines.clear();
             }
             if !lines.is_empty() {
-                let tail: String = text.chars().rev().take(200).collect::<Vec<_>>().into_iter().rev().collect();
-                m.last_text.insert(job.label.clone(), tail);
+                m.last_text.insert(job.label.clone(), tail(&text, 200));
                 if let Some(t) = tracker.take() {
                     m.tracker = t;
                     m.tracker.save(&m.id);
                 }
                 m.lines += lines.len();
             }
-            self.save_meta(m, serde_json::Value::Null);
         }
         drop(slot);
         for line in lines {

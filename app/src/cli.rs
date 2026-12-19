@@ -19,7 +19,7 @@ fn client() -> reqwest::blocking::Client {
 
 /// Calls an operation on the running service.
 pub fn call(op: &str, args: &Value) -> Result<Value> {
-    let url = format!("http://127.0.0.1:{}/api/op/{op}", server::port());
+    let url = server::url(&format!("/api/op/{op}"));
     let resp = client().post(&url).header("X-Steno", "1").header("Content-Type", "application/json")
         .body(args.to_string()).send()
         .map_err(|e| if e.is_connect() {
@@ -190,15 +190,6 @@ pub fn install() -> Result<()> {
     std::fs::create_dir_all(unit_path().parent().unwrap())?;
     std::fs::write(unit_path(), unit)?;
     sh("systemctl", &["--user", "daemon-reload"])?;
-    // Something else (the old Live Meeting app) holding the port would stop the service starting.
-    if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", server::port())) {
-        drop(s);
-        let active = sh("systemctl", &["--user", "is-active", "steno"]).map(|o| o.trim() == "active").unwrap_or(false);
-        if !active {
-            println!("! Port {} is in use (the old Live Meeting app?). Quit it, then run `systemctl --user restart steno`.",
-                     server::port());
-        }
-    }
     sh("systemctl", &["--user", "enable", "steno"])?;
     sh("systemctl", &["--user", "restart", "steno"])?;
     println!("✓ service installed and started: {} (logs: journalctl --user -u steno)", unit_path().display());
@@ -243,7 +234,7 @@ pub fn install() -> Result<()> {
 }
 
 fn mcp_url() -> String {
-    format!("http://127.0.0.1:{}/mcp", server::port())
+    server::url("/mcp")
 }
 
 /// Tells Claude Code where the tools and skills are (user-wide, so they show as `/steno:...`).

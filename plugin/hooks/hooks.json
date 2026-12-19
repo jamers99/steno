@@ -1,12 +1,24 @@
 {
-  "description": "Attaches what was just said in the meeting to each message, in chats that follow it (that used /steno:start or the meeting tools). The Steno Live service decides; other chats get nothing, and nothing happens when it isn't running.",
+  "description": "Chats where Claude uses the Steno Live meeting tools follow the meeting: each message you send there carries what was just said. Other chats get nothing, and nothing happens when the service isn't running.",
   "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "mcp__.*steno.*__(start_meeting|catch_up|meeting_status|read_transcript)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "curl -sf -m 1 -o /dev/null -H 'X-Steno: 1' -H 'Content-Type: application/json' --data-binary @- \"http://127.0.0.1:${STENO_PORT:-47821}/api/hook?join=1\" || true",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
     "UserPromptSubmit": [
       {
         "hooks": [
           {
             "type": "command",
-            "command": "curl -sf -m 1 -H 'X-Steno: 1' -H 'Content-Type: application/json' --data-binary @- \"http://127.0.0.1:${STENO_PORT:-47821}/api/hook?minutes=${STENO_HOOK_MINUTES:-5}\" || true",
+            "command": "curl -sf -m 1 -H 'X-Steno: 1' -H 'Content-Type: application/json' --data-binary @- \"http://127.0.0.1:${STENO_PORT:-47821}/api/hook\" || true",
             "timeout": 3
           }
         ]

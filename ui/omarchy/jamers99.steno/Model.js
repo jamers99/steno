@@ -28,11 +28,11 @@ function elapsed(startedAt, nowMs) {
   return (h > 0 ? h + ":" : "") + mm + ":" + (sec < 10 ? "0" : "") + sec
 }
 
-// "recording" | "muted" | "stopping" | "idle"; anything else reads as idle.
+// "recording" | "muted" | "idle"; anything else reads as idle.
 function phase(state) {
   if (!state) return "off"
   var s = String(state.status || "idle")
-  return (s === "recording" || s === "muted" || s === "stopping") ? s : "idle"
+  return (s === "recording" || s === "muted") ? s : "idle"
 }
 
 function clip(text, max) {

@@ -9,6 +9,7 @@
 //! rewriting the transcript. Saving their voice keeps the voiceprint so they're recognized
 //! in later meetings. Voiceprints never leave this computer and `forget_voice` deletes them.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -46,7 +47,12 @@ fn voice_threshold() -> f32 {
 }
 
 pub fn enabled() -> bool {
-    !matches!(store::env("SPEAKERS").as_deref(), Some("off" | "0" | "false"))
+    store::env_on("SPEAKERS")
+}
+
+/// Whether to tell voices apart in audio with this label ("me" is always the user).
+pub fn wanted(label: &str) -> bool {
+    enabled() && label != "me"
 }
 
 // ---------------------------------------------------------------- embeddings
@@ -92,14 +98,27 @@ pub fn normalize(mut v: Vec<f32>) -> Vec<f32> {
     v
 }
 
-pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
+/// How alike two voiceprints are (they're kept unit length, so this is their cosine).
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     if a.len() != b.len() {
         return 0.0;
     }
-    let dot: f32 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let na = a.iter().map(|x| x * x).sum::<f32>().sqrt();
-    let nb = b.iter().map(|x| x * x).sum::<f32>().sqrt();
-    if na == 0.0 || nb == 0.0 { 0.0 } else { dot / (na * nb) }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+/// The weighted mean of two voiceprints.
+fn blend(a: &[f32], wa: f32, b: &[f32], wb: f32) -> Vec<f32> {
+    normalize(a.iter().zip(b).map(|(x, y)| x * wa + y * wb).collect())
+}
+
+/// Speakers on the far side of a call are "Remote S1", ...
+fn on_remote(key: &str) -> bool {
+    key.starts_with("Remote")
+}
+
+/// An unnamed speaker: "S2", "Remote S1".
+fn is_generic(key: &str) -> bool {
+    key.trim_start_matches("Remote ").strip_prefix('S').is_some_and(|n| n.parse::<u32>().is_ok())
 }
 
 // ---------------------------------------------------------------- turns within an utterance
@@ -124,7 +143,8 @@ pub fn turns(embedder: &Embedder, audio: &[f32]) -> Vec<Turn> {
     let rate = RATE as f64;
     let len = audio.len() as f64 / rate;
     let whole = || vec![Turn { start: 0.0, end: len, embedding: embedder.embed(audio) }];
-    if len < 2.0 * WINDOW_SECS {
+    // Too short for two turns of the minimum length.
+    if len < 2.0 * MIN_TURN_SECS {
         return whole();
     }
     let n = ((len - WINDOW_SECS) / HOP_SECS).floor() as usize + 1;
@@ -186,13 +206,16 @@ pub fn turns(embedder: &Embedder, audio: &[f32]) -> Vec<Turn> {
     let mut i = 1;
     while i < out.len() {
         let same = match (&out[i - 1].embedding, &out[i].embedding) {
-            (Some(x), Some(y)) => cosine(x, y) >= cluster_threshold() + 0.05,
+            (Some(x), Some(y)) => dot(x, y) >= cluster_threshold() + 0.05,
             _ => true,
         };
         if same {
             let next = out.remove(i);
-            out[i - 1].end = next.end;
-            out[i - 1].embedding = embed(out[i - 1].start, out[i - 1].end);
+            let prev = &mut out[i - 1];
+            if let (Some(x), Some(y)) = (&prev.embedding, &next.embedding) {
+                prev.embedding = Some(blend(x, (prev.end - prev.start) as f32, y, (next.end - next.start) as f32));
+            }
+            prev.end = next.end;
         } else {
             i += 1;
         }
@@ -211,7 +234,7 @@ pub fn agglomerate(items: &[Option<Vec<f32>>], threshold: f32) -> Vec<Option<usi
     let n = idx.len();
     // sum[a][b]: total similarity between the members of groups a and b.
     let mut sum: Vec<Vec<f32>> = idx.iter().map(|&i| idx.iter()
-        .map(|&j| cosine(items[i].as_ref().unwrap(), items[j].as_ref().unwrap())).collect()).collect();
+        .map(|&j| dot(items[i].as_ref().unwrap(), items[j].as_ref().unwrap())).collect()).collect();
     let mut size = vec![1usize; n];
     let mut members: Vec<Vec<usize>> = (0..n).map(|i| vec![i]).collect();
     let mut alive = vec![true; n];
@@ -309,8 +332,7 @@ pub fn save_voice(name: &str, embedding: &[f32], count: usize) -> Result<()> {
     // Blend with what's already saved, weighted by how much audio each came from.
     if let Some(old) = load_voices().into_iter().find(|v| store::slug(&v.name, 60) == store::slug(name, 60)) {
         if old.embedding.len() == embedding.len() {
-            let (a, b) = (old.count.max(1) as f32, count.max(1) as f32);
-            voice.embedding = normalize(old.embedding.iter().zip(embedding).map(|(x, y)| x * a + y * b).collect());
+            voice.embedding = blend(&old.embedding, old.count.max(1) as f32, embedding, count.max(1) as f32);
             voice.count = old.count + count;
         }
     }
@@ -345,8 +367,9 @@ pub struct Cluster {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Tracker {
     pub clusters: Vec<Cluster>,
+    /// Saved voices, shared by the copies made for each utterance.
     #[serde(skip)]
-    voices: Vec<Voice>,
+    voices: std::sync::Arc<Vec<Voice>>,
     #[serde(skip)]
     last: Option<(String, f64)>, // speaker, end offset
 }
@@ -361,7 +384,7 @@ impl Tracker {
         let mut t: Tracker = store::read_json(&clusters_path(id))
             .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default();
-        t.voices = load_voices();
+        t.voices = load_voices().into();
         t
     }
 
@@ -375,7 +398,7 @@ impl Tracker {
         let Some(e) = embedding else {
             // Too short to tell: likely whoever just spoke.
             if let Some((who, last_end)) = self.last.clone() {
-                if offset - last_end <= FOLLOW_GAP && who.starts_with("Remote") == (src == "remote") {
+                if offset - last_end <= FOLLOW_GAP && on_remote(&who) == (src == "remote") {
                     self.last = Some((who.clone(), end));
                     return who;
                 }
@@ -388,25 +411,24 @@ impl Tracker {
     }
 
     fn best(&mut self, e: &[f32], prefix: &str, secs: f64, offset: f64) -> String {
-        let is_remote = prefix.starts_with("Remote");
+        let is_remote = on_remote(prefix);
         let long = secs >= NEW_SPEAKER_SECS;
         // Known voices first (only for the room / mic side; remote people could be anyone),
         // and only from enough speech to be sure.
         let voice = self.voices.iter()
             .filter(|_| !is_remote && secs >= 2.0)
-            .map(|v| (cosine(&v.embedding, e), v.name.clone()))
+            .map(|v| (dot(&v.embedding, e), v.name.clone()))
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .filter(|(s, _)| *s >= voice_threshold());
         let cluster = self.clusters.iter()
-            .filter(|c| c.key.starts_with("Remote") == is_remote)
-            .map(|c| (cosine(&c.centroid, e), c.key.clone(), c.secs))
+            .filter(|c| on_remote(&c.key) == is_remote)
+            .map(|c| (dot(&c.centroid, e), c.key.clone(), c.secs))
             .max_by(|a, b| a.0.total_cmp(&b.0));
         let following = self.last.as_ref()
-            .filter(|(who, last_end)| offset - last_end <= FOLLOW_GAP && who.starts_with("Remote") == is_remote)
+            .filter(|(who, last_end)| offset - last_end <= FOLLOW_GAP && on_remote(who) == is_remote)
             .map(|(who, _)| who.clone());
         let new_key = |clusters: &[Cluster]| {
-            let n = clusters.iter().filter(|c| c.key.starts_with(prefix)
-                && c.key[prefix.len()..].parse::<usize>().is_ok()).count() + 1;
+            let n = clusters.iter().filter(|c| is_generic(&c.key) && on_remote(&c.key) == is_remote).count() + 1;
             format!("{prefix}{n}")
         };
         let key = match (voice, cluster) {
@@ -427,7 +449,7 @@ impl Tracker {
         // Only speech that sounds like a speaker shapes their voiceprint: a short clip given
         // to someone because they were just talking may be someone else.
         let fits = self.clusters.iter().find(|c| c.key == key)
-            .is_none_or(|c| long || cosine(&c.centroid, e) >= SHORT_MATCH);
+            .is_none_or(|c| long || dot(&c.centroid, e) >= SHORT_MATCH);
         if !fits {
             return key;
         }
@@ -435,8 +457,7 @@ impl Tracker {
         let w = secs.min(10.0) as f32;
         match self.clusters.iter_mut().find(|c| c.key == key) {
             Some(c) => {
-                let cw = c.secs.max(c.count as f32);
-                c.centroid = normalize(c.centroid.iter().zip(e).map(|(x, y)| x * cw + y * w).collect());
+                c.centroid = blend(&c.centroid, c.secs.max(c.count as f32), e, w);
                 c.count += 1;
                 c.secs += w;
             }
@@ -461,99 +482,54 @@ pub fn remember_voice(id: &str, speaker: &str, name: &str) -> Result<()> {
 // ---------------------------------------------------------------- whole-meeting clustering
 
 /// How a finished meeting's live speaker labels should be tidied (label -> new label), from
-/// the voiceprints the live tracker kept for each.
-pub fn tidy_labels(id: &str) -> std::collections::HashMap<String, String> {
-    let t = Tracker::load(id);
-    let items: Vec<(Option<Vec<f32>>, String, f64)> = t.clusters.iter()
-        .map(|c| (Some(c.centroid.clone()), c.key.clone(), c.secs.max(c.count as f32) as f64))
-        .collect();
-    recluster(&items).into_iter().zip(&items)
-        .filter_map(|(new, it)| new.map(|n| (it.1.clone(), n)))
-        .collect()
+/// the voiceprints the live tracker kept for each. Live labels are kept (they came from
+/// cleaner, utterance-sized audio), except that a speaker heard for only a few seconds is
+/// folded into the nearest voice, and two speakers whose voices clearly match become one.
+pub fn tidy_labels(id: &str) -> HashMap<String, String> {
+    merge_speakers(Tracker::load(id).clusters)
 }
 
-/// Tidies a whole meeting's speaker labels once it's over. Each item is a stretch of
-/// speech: its voiceprint, its live label, and how long it is. Live labels are kept (they
-/// came from cleaner, utterance-sized audio) except that a speaker heard for less than a few
-/// seconds in total is folded into the voice nearest to it (or the speech before it), and
-/// two speakers whose voices clearly match become one. Returns the label for each item
-/// (None: keep the live label).
-pub fn recluster(items: &[(Option<Vec<f32>>, String, f64)]) -> Vec<Option<String>> {
-    let debug = std::env::var("STENO_DEBUG_SPEAKERS").is_ok();
-    let mut labels: Vec<String> = items.iter().map(|i| i.1.clone()).collect();
-    let generic = |l: &str| l.trim_start_matches("Remote ").strip_prefix('S').is_some_and(|n| n.parse::<u32>().is_ok());
+fn merge_speakers(mut groups: Vec<Cluster>) -> HashMap<String, String> {
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    let weight = |c: &Cluster| c.secs.max(c.count as f32);
     loop {
-        // Each label's voiceprint (weighted by duration) and how much speech it has.
-        let mut keys: Vec<String> = labels.iter().filter(|l| l.as_str() != "?").cloned().collect();
-        keys.sort();
-        keys.dedup();
-        let mut groups: Vec<(String, Vec<f32>, f64)> = vec![];
-        for k in &keys {
-            let mut sum: Option<Vec<f32>> = None;
-            let mut secs = 0.0;
-            for (it, l) in items.iter().zip(&labels) {
-                if l != k {
-                    continue;
-                }
-                secs += it.2;
-                if let Some(e) = &it.0 {
-                    let w = it.2.min(30.0) as f32;
-                    let s = sum.get_or_insert_with(|| vec![0.0; e.len()]);
-                    s.iter_mut().zip(e).for_each(|(a, b)| *a += b * w);
-                }
-            }
-            if let Some(sum) = sum {
-                groups.push((k.clone(), normalize(sum), secs));
-            }
-        }
-        if debug {
-            for g in &groups {
-                let sims: Vec<String> = groups.iter().map(|h| format!("{:4}", (cosine(&g.1, &h.1) * 100.0) as i32)).collect();
-                eprintln!("DBG {:10} {:6.1}s {}", g.0, g.2, sims.join(""));
-            }
-        }
-        let side = |k: &str| k.starts_with("Remote");
         // The closest other speaker on the same side.
         let nearest = |i: usize| groups.iter().enumerate()
-            .filter(|(j, g)| *j != i && side(&g.0) == side(&groups[i].0))
-            .map(|(j, g)| (j, cosine(&groups[i].1, &g.1)))
+            .filter(|(j, g)| *j != i && on_remote(&g.key) == on_remote(&groups[i].key))
+            .map(|(j, g)| (j, dot(&groups[i].centroid, &g.centroid)))
             .max_by(|a, b| a.1.total_cmp(&b.1));
-        // A barely heard speaker (one stray label) goes to the nearest voice; two speakers
-        // that sound the same are merged into the one heard more (a name beats an "S2").
-        let mut change: Option<(String, String)> = None;
-        let mut small: Vec<usize> = (0..groups.len()).filter(|&i| groups[i].2 < NEW_SPEAKER_SECS * 2.0 && generic(&groups[i].0)).collect();
-        small.sort_by(|&a, &b| groups[a].2.total_cmp(&groups[b].2));
-        if let Some(&i) = small.first() {
-            if let Some((j, _)) = nearest(i) {
-                change = Some((groups[i].0.clone(), groups[j].0.clone()));
-            }
-        }
-        if change.is_none() {
-            let mut best: Option<(usize, usize, f32)> = None;
-            for i in 0..groups.len() {
-                if let Some((j, s)) = nearest(i) {
-                    if s >= cluster_threshold() + 0.15 && best.is_none_or(|b| s > b.2) {
-                        best = Some((i, j, s));
-                    }
-                }
-            }
-            if let Some((i, j, _)) = best {
-                let keep_j = match (generic(&groups[i].0), generic(&groups[j].0)) {
-                    (true, false) => true,
-                    (false, true) => false,
-                    _ => groups[j].2 >= groups[i].2,
-                };
-                let (from, to) = if keep_j { (i, j) } else { (j, i) };
-                change = Some((groups[from].0.clone(), groups[to].0.clone()));
-            }
-        }
-        let Some((from, to)) = change else { break };
-        if debug {
-            eprintln!("DBG {from} -> {to}");
-        }
-        labels.iter_mut().filter(|l| **l == from).for_each(|l| *l = to.clone());
+        // The least heard stray first; else the two most alike voices, kept under the name, or
+        // else under the one heard more.
+        let stray = (0..groups.len())
+            .filter(|&i| weight(&groups[i]) < 2.0 * NEW_SPEAKER_SECS as f32 && is_generic(&groups[i].key))
+            .min_by(|&a, &b| weight(&groups[a]).total_cmp(&weight(&groups[b])));
+        let pair = match stray.and_then(|i| nearest(i).map(|(j, _)| (i, j))) {
+            Some(p) => Some(p),
+            None => (0..groups.len())
+                .filter_map(|i| nearest(i).map(|(j, s)| (i, j, s)))
+                .filter(|p| p.2 >= cluster_threshold() + 0.15)
+                .max_by(|a, b| a.2.total_cmp(&b.2))
+                .map(|(i, j, _)| {
+                    let keep_j = match (is_generic(&groups[i].key), is_generic(&groups[j].key)) {
+                        (true, false) => true,
+                        (false, true) => false,
+                        _ => weight(&groups[j]) >= weight(&groups[i]),
+                    };
+                    if keep_j { (i, j) } else { (j, i) }
+                }),
+        };
+        let Some((from, to)) = pair else { break };
+        let f = groups[from].clone();
+        let t = &mut groups[to];
+        t.centroid = blend(&t.centroid, weight(t).min(30.0), &f.centroid, weight(&f).min(30.0));
+        t.secs += f.secs;
+        t.count += f.count;
+        let to_key = t.key.clone();
+        groups.remove(from);
+        renamed.values_mut().filter(|v| **v == f.key).for_each(|v| *v = to_key.clone());
+        renamed.insert(f.key, to_key);
     }
-    items.iter().zip(labels).map(|(it, l)| (l != it.1).then_some(l)).collect()
+    renamed
 }
 
 #[cfg(test)]
@@ -594,34 +570,27 @@ mod tests {
     #[test]
     fn known_voice_wins() {
         let mut t = Tracker::default();
-        t.voices.push(Voice { name: "Beth".into(), embedding: v(&[0.0, 0.0, 1.0]), count: 5, updated: String::new() });
+        std::sync::Arc::make_mut(&mut t.voices).push(Voice { name: "Beth".into(), embedding: v(&[0.0, 0.0, 1.0]), count: 5, updated: String::new() });
         assert_eq!(t.assign("room", Some(&v(&[0.1, 0.0, 1.0])), 0.0, 2.0), "Beth");
         assert_eq!(t.assign("room", Some(&v(&[1.0, 0.0, 0.0])), 3.0, 7.0), "S1");
     }
 
     #[test]
-    fn recluster_folds_strays_and_merges_same_voices() {
-        let a = v(&[1.0, 0.05, 0.0]);
-        let a2 = v(&[1.0, 0.0, 0.05]);
-        let b = v(&[0.0, 1.0, 0.0]);
-        let items = vec![
-            (Some(a.clone()), "S1".to_string(), 8.0),
-            (Some(a2.clone()), "S3".to_string(), 2.0),          // a stray label, briefly heard
-            (Some(b.clone()), "S2".to_string(), 6.0),
-            (Some(b.clone()), "S2".to_string(), 5.0),
-            (Some(v(&[0.1, 0.9, 0.2])), "S7".to_string(), 1.5), // another stray, sounds like S2
-            (Some(a2.clone()), "S4".to_string(), 9.0),           // the same voice as S1, heard a lot
-            (Some(a.clone()), "Beth".to_string(), 7.0),          // ...and named
-            (None, "S2".to_string(), 3.0),
-        ];
-        let out = recluster(&items);
-        let label = |i: usize| out[i].clone().unwrap_or(items[i].1.clone());
-        assert_eq!(label(1), "Beth");
-        assert_eq!(label(0), "Beth");
-        assert_eq!(label(5), "Beth");
-        assert_eq!(label(4), "S2");
-        assert_eq!(out[2], None);
-        assert_eq!(out[7], None);
+    fn tidying_folds_strays_and_merges_same_voices() {
+        let c = |key: &str, e: &[f32], secs: f32| Cluster { key: key.into(), centroid: v(e), count: 1, secs };
+        let out = merge_speakers(vec![
+            c("S1", &[1.0, 0.05, 0.0], 8.0),
+            c("S3", &[1.0, 0.0, 0.05], 2.0),  // a stray label, briefly heard
+            c("S2", &[0.0, 1.0, 0.0], 14.0),
+            c("S7", &[0.1, 0.9, 0.2], 1.5),   // another stray, sounds like S2
+            c("S4", &[1.0, 0.0, 0.05], 9.0),  // the same voice as S1, heard a lot
+            c("Beth", &[1.0, 0.05, 0.0], 7.0), // ...and named
+        ]);
+        assert_eq!(out["S1"], "Beth");
+        assert_eq!(out["S3"], "Beth");
+        assert_eq!(out["S4"], "Beth");
+        assert_eq!(out["S7"], "S2");
+        assert!(!out.contains_key("S2"));
     }
 
     #[test]
@@ -648,43 +617,5 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].2.as_str(), out[0].3.as_str()), ("S1", "Hi there."));
         assert_eq!((out[1].2.as_str(), out[1].3.as_str()), ("S2", "Hello back."));
-    }
-}
-
-#[cfg(test)]
-mod calibrate_meeting {
-    /// CAL_DIR=<meeting dir> cargo test calibrate_meeting -- --ignored --nocapture
-    /// Prints how alike the voices of a saved meeting's lines are.
-    #[test]
-    #[ignore]
-    fn line_similarity() {
-        let dir = std::path::PathBuf::from(std::env::var("CAL_DIR").unwrap());
-        let mut r = claxon::FlacReader::open(dir.join("audio/mic.flac")).unwrap();
-        let audio: Vec<f32> = r.samples().map(|s| s.unwrap() as f32 / 32768.0).collect();
-        let file = std::env::var("CAL_FILE").unwrap_or("transcript.jsonl".into());
-        let lines: Vec<serde_json::Value> = std::fs::read_to_string(dir.join(file)).unwrap()
-            .lines().map(|l| serde_json::from_str(l).unwrap()).collect();
-        let e = super::Embedder::load().unwrap();
-        let at = |t: f64| ((t * 16000.0) as usize).min(audio.len());
-        let mut embs = vec![];
-        for l in &lines {
-            let (a, b) = (l["offset"].as_f64().unwrap(), l["end"].as_f64().unwrap());
-            embs.push(e.embed(&audio[at(a)..at(b)]));
-            println!("{:3} {a:6.1} {:4.1} {:5} {}", embs.len() - 1, b - a, l["speaker"].as_str().unwrap_or(""),
-                     l["text"].as_str().unwrap().chars().take(50).collect::<String>());
-        }
-        print!("    ");
-        for j in 0..embs.len() { print!("{j:3}"); }
-        println!();
-        for i in 0..embs.len() {
-            print!("{i:3} ");
-            for j in 0..embs.len() {
-                match (&embs[i], &embs[j]) {
-                    (Some(x), Some(y)) => print!("{:3}", (super::cosine(x, y) * 100.0).round() as i32),
-                    _ => print!("  -"),
-                }
-            }
-            println!();
-        }
     }
 }

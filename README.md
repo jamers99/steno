@@ -60,7 +60,7 @@ claude plugin install steno@jamers99
 
 It's optional. Without it, Claude calls `catch_up` before answering during a meeting. With it, each message you send in a chat that's following the meeting arrives with the new transcript lines already attached, which is faster.
 
-**What runs in your chats:** the hook runs on every message in every chat, as one `curl` to the service that times out after a second. The service answers with nothing unless a meeting is running *and* that chat has joined it: by running `/steno:start`, or by Claude in it having used the meeting tools. Other chats get nothing, and nothing happens when the service isn't running. Several chats can follow one meeting, and each gets every line.
+**What runs in your chats:** the hook runs on every message in every chat, as one `curl` to the service that times out after a second. The service answers with nothing unless a meeting is running *and* that chat follows it, which it does once Claude in it has used the meeting tools (`/steno:start` does). Other chats get nothing, and nothing happens when the service isn't running. Several chats can follow one meeting, and each gets every line. A chat stops following when the service restarts, until Claude in it uses the meeting tools again.
 
 ## Using it
 
@@ -138,12 +138,10 @@ Set them in the service with `systemctl --user edit steno` (an `[Service]` secti
 | `STENO_GPU` | discrete GPU | Vulkan device index (the service logs the list at startup). |
 | `STENO_MODEL_IDLE_MINUTES` | `15` | Unload the speech model after this long without a meeting. |
 | `STENO_SPEAKERS` | on | `off` to skip telling voices apart. |
-| `STENO_SPEAKER_THRESHOLD` | `0.5` | How alike two stretches of speech must sound to be the same speaker (0–1). Raise it if different people get the same label; lower it if one person gets several. |
+| `STENO_SPEAKER_THRESHOLD` | `0.45` | How alike two stretches of speech must sound to be the same speaker (0–1). Raise it if different people get the same label; lower it if one person gets several. |
 | `STENO_FINAL_PASS` | on | `off` to skip the improved transcript after a meeting. |
 | `STENO_KEEP_AUDIO_DAYS` | `30` | Delete meeting audio after this many days. `0` keeps it forever. |
 | `STENO_HOME` | platform data folder | Where meetings, voices and models live. |
-
-Claude Code side: `STENO_HOOK_MINUTES` (default `5`) sets how many minutes of new transcript the hook attaches. Anything older is left to `read_transcript`.
 
 ## Local API
 
@@ -153,14 +151,19 @@ The service listens on `127.0.0.1` only. Requests must be addressed to `127.0.0.
 |---|---|
 | `/mcp` | MCP (protocol versions up to 2026-07-28): the tools, and the skills through the skills extension |
 | `POST /api/op/<name>` | Any operation, with its arguments as a JSON body. Returns `{ok, text, data}`. `steno help` lists them. |
-| `GET /api/status` | Current state as JSON |
-| `POST /api/hook?minutes=5` | Output for Claude Code's `UserPromptSubmit` hook |
+| `POST /api/hook` | Claude Code's hooks: `?join=1` after a chat uses the meeting tools, then each prompt gets what was said since |
 
 The service also keeps its current state in `$XDG_RUNTIME_DIR/steno/state.json` while it runs, so a widget can watch the file instead of polling.
 
 ## Windows
 
-Build with the tray app: `cargo build --release --features gui` (add `vulkan` for the GPU). It needs the Rust toolchain (MSVC), cmake, and the WebView2 runtime (already on Windows 11). For an installer: `cargo install tauri-cli`, then `cargo tauri build --features gui` in `app/`. Start `steno.exe --background` from a shortcut in `shell:startup`, and register it with Claude Code with `claude mcp add --scope user --transport http steno http://127.0.0.1:47821/mcp`.
+Build with the tray app: `cargo build --release --features gui` (add `vulkan` for the GPU). It needs the Rust toolchain (MSVC), cmake, and the WebView2 runtime (already on Windows 11). For an installer: `cargo install tauri-cli`, then `cargo tauri build --features gui` in `app/`. Start `steno.exe gui --background` from a shortcut in `shell:startup`, and register it with Claude Code with `claude mcp add --scope user --transport http steno http://127.0.0.1:47821/mcp`.
+
+## Tests
+
+- `cargo test` in `app/`: unit tests (transcript paging, speaker tracking, word splitting).
+- `node ui/omarchy/jamers99.steno/tests/model.test.mjs`: the bar widget's data handling.
+- `mise run test-audio`: runs the recordings in [`app/tests/audio`](app/tests/audio) through the release build and scores the speaker labels against who really spoke when. `app/tests/audio/fetch.sh` downloads them first (`--ami` adds a 5-minute, 4-person meeting).
 
 ## Testing without a microphone
 

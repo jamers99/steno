@@ -41,12 +41,12 @@ The user is in a live conversation and glancing at Claude between sentences. For
 message until the meeting stops:
 
 - Get fresh context first. If the message arrived with a `<steno_transcript>` block, use
-  it. Otherwise call `catch_up` before answering. The block only holds the last few minutes
-  since your previous turn; use `read_transcript` (with `last_minutes`, `from_minute` /
+  it. Otherwise call `catch_up` before answering. Either only holds what's new since you
+  last looked, and long stretches are cut to the most recent part; use `read_transcript` (with `last_minutes`, `from_minute` /
   `to_minute`, or `offset` to page through) for older parts.
-- If a `<steno_error>` block or a recorder error appears, tell the user in one line:
-  transcription may be failing even though it says it's listening.
-- If a `<steno_status>` block or the tools say recording is muted, the user paused it on
+- If a recorder error appears, tell the user in one line: transcription may be failing even
+  though it says it's listening.
+- If it says recording is muted, the user paused it on
   purpose. Mention it only if they ask about something said while muted. Use
   `resume_meeting` only when they ask you to; `mute_meeting` when they ask you to stop
   listening for a bit.

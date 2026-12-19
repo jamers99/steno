@@ -27,14 +27,15 @@ use serde_json::{Map, Value, json};
 
 pub const MERGE_GAP_SEC: f64 = 1.5;
 pub const APP_DIR: &str = "steno";
-const LEGACY_APP_DIR: &str = "live-meeting";
 
-/// A setting from the environment: `STENO_<NAME>`, or the old `LIVE_MEETING_<NAME>`.
+/// A setting from the environment: `STENO_<NAME>`.
 pub fn env(name: &str) -> Option<String> {
-    std::env::var(format!("STENO_{name}"))
-        .or_else(|_| std::env::var(format!("LIVE_MEETING_{name}")))
-        .ok()
-        .filter(|v| !v.is_empty())
+    std::env::var(format!("STENO_{name}")).ok().filter(|v| !v.is_empty())
+}
+
+/// An on/off setting; anything but off/0/false counts as on.
+pub fn env_on(name: &str) -> bool {
+    !matches!(env(name).as_deref(), Some("off" | "0" | "false"))
 }
 
 pub fn env_f64(name: &str, default: f64) -> f64 {
@@ -65,20 +66,8 @@ impl Line {
 pub fn data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let root = env("HOME").map(PathBuf::from).unwrap_or_else(|| {
-            let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
-            let (new, old) = (base.join(APP_DIR), base.join(LEGACY_APP_DIR));
-            if !new.exists() && old.is_dir() {
-                match fs::rename(&old, &new) {
-                    Ok(()) => log::info!("moved {} to {}", old.display(), new.display()),
-                    Err(e) => {
-                        log::warn!("couldn't move {} to {}: {e}; using the old folder", old.display(), new.display());
-                        return old;
-                    }
-                }
-            }
-            new
-        });
+        let root = env("HOME").map(PathBuf::from)
+            .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR));
         let _ = fs::create_dir_all(root.join("meetings"));
         root
     })
@@ -108,8 +97,9 @@ pub fn meeting_dir(id: &str) -> PathBuf {
 }
 
 pub fn slug(text: &str, max: usize) -> String {
-    let re = regex::Regex::new(r"[^a-z0-9]+").unwrap();
-    re.replace_all(&text.to_lowercase(), "-").trim_matches('-').chars().take(max).collect()
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.join("-").chars().take(max).collect()
 }
 
 pub fn new_meeting_id(title: &str) -> String {
@@ -148,7 +138,7 @@ pub fn read_json(path: &Path) -> Option<Value> {
 
 pub fn write_json(path: &Path, data: &Value) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(data)?)?;
+    fs::write(&tmp, serde_json::to_string(data)?)?;
     fs::rename(tmp, path)
 }
 

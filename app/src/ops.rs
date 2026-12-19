@@ -275,7 +275,7 @@ pub struct LinesArgs {
 
 fn pick_meeting(engine: &Engine, meeting: Option<String>) -> Result<String> {
     let id = meeting.filter(|m| !m.trim().is_empty())
-        .or(engine.snapshot().meeting_id)
+        .or(engine.meeting_id())
         .or_else(store::latest_meeting_id)
         .context("No meetings recorded yet.")?;
     anyhow::ensure!(store::valid_meeting(&id), "No meeting with id '{id}'.");
@@ -430,24 +430,29 @@ fn mark(engine: &Arc<Engine>, a: MarkArgs, _: Caller) -> Result<Output> {
 }
 
 fn catch_up(engine: &Arc<Engine>, _: NoArgs, _: Caller) -> Result<Output> {
+    Ok(Output::text(new_lines(engine, "mcp", MAX_CHARS).unwrap_or_else(|| "No meeting is being recorded.".into())))
+}
+
+/// What was said since `reader` last looked, with notes about muting and errors; None when no
+/// meeting is being recorded. Used by `catch_up` and by the prompt hook.
+pub fn new_lines(engine: &Engine, reader: &str, max_chars: usize) -> Option<String> {
     let s = engine.snapshot();
-    let Some(id) = s.meeting_id else { return Ok(Output::text("No meeting is being recorded.")) };
-    let new = store::take_new_lines(&id, "mcp");
-    let mut extra = String::new();
+    let id = s.meeting_id.clone()?;
+    let new = store::take_new_lines(&id, reader);
+    let mut text = if !new.is_empty() {
+        clip_tail(store::format_lines(&new, &store::speaker_names(&id)), max_chars)
+    } else if s.model_loading() {
+        "Nothing new yet: the speech model is still loading, and audio is being buffered.".into()
+    } else {
+        "Nothing new has been said since you last looked.".into()
+    };
     if s.status == "muted" {
-        extra += "\n(The user has muted recording; nothing is being captured right now.)";
+        text += "\n(The user has muted recording; nothing is being captured right now.)";
     }
-    if let Some(e) = s.error {
-        extra += &format!("\nRecorder error: {e}");
+    if let Some(e) = s.error.or(if s.model_status == "failed" { s.model_error } else { None }) {
+        text += &format!("\nRecorder error: {e}");
     }
-    if new.is_empty() {
-        if matches!(s.model_status.as_str(), "downloading" | "loading") {
-            return Ok(Output::text(format!("Nothing new yet — the speech model is still loading; audio is being buffered.{extra}")));
-        }
-        return Ok(Output::text(format!("Nothing new has been said since you last looked.{extra}")));
-    }
-    Ok(Output::with(clip_tail(store::format_lines(&new, &store::speaker_names(&id)), MAX_CHARS) + &extra,
-                    json!({ "lines": new.len() })))
+    Some(text)
 }
 
 fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Output> {

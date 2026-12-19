@@ -5,7 +5,7 @@
 //! and the previous lines as context (names and numbers come out more consistent). Who
 //! said each word comes from the live labels at that moment (they were worked out on
 //! utterance-sized audio, which tells voices apart better than these longer windows), tidied
-//! over the whole meeting (speakers.rs, `recluster`): stray labels folded in, and labels
+//! over the whole meeting (speakers.rs, `tidy_labels`): stray labels folded in, and labels
 //! that turn out to be the same voice merged. The result goes to `transcript.final.jsonl`;
 //! the live transcript is kept as it was.
 //!
@@ -22,7 +22,7 @@ use serde_json::json;
 use crate::archive;
 use crate::engine::{self, Engine, Models, Progress};
 use crate::speakers;
-use crate::speech::{self, FRAME, Segmenter};
+use crate::speech;
 use crate::store::{self, Line};
 
 const MAX_SEGMENT_SECS: f64 = 30.0;
@@ -31,7 +31,7 @@ const IN_FLIGHT: usize = 6;
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 pub fn enabled() -> bool {
-    !matches!(store::env("FINAL_PASS").as_deref(), Some("off" | "0" | "false"))
+    store::env_on("FINAL_PASS")
 }
 
 /// Starts the pass for a meeting in the background (one meeting at a time).
@@ -73,7 +73,7 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
     let vocab = speech::vocabulary_prompt(&store::meta_str(&meta, "vocabulary"));
     let live = store::read_lines(id);
     let sources: Vec<(String, String)> = archive::sources(id).into_iter()
-        .filter_map(|s| engine::label_for_source(&s, &meta).map(|l| (s, l)))
+        .filter_map(|s| engine::label_in(&s, &meta).map(|l| (s, l)))
         .collect();
     let total: f64 = sources.iter().map(|(s, _)| archive::duration(id, s)).sum::<f64>().max(1.0);
     let mut done_secs = 0.0;
@@ -83,44 +83,23 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
         let context: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let (tx, rx) = bounded::<anyhow::Result<Vec<Line>>>(IN_FLIGHT * 2);
         let mut in_flight = 0usize;
-        let collect = |res: anyhow::Result<Vec<Line>>, out: &mut Vec<Line>| -> anyhow::Result<()> {
-            out.extend(res?);
-            Ok(())
-        };
-        let mut seg = Segmenter::new(MAX_SEGMENT_SECS);
-        let send = |offset: f64, audio: Vec<f32>, out: &mut Vec<Line>, in_flight: &mut usize| -> anyhow::Result<()> {
+        let mut send = |offset: f64, audio: Vec<f32>| -> anyhow::Result<()> {
             let (tx, label, vocab, context) = (tx.clone(), label.clone(), vocab.clone(), context.clone());
-            let want_speaker = speakers::enabled() && label != "me";
+            let want_speaker = speakers::wanted(&label);
             engine.run_task(Box::new(move |e: &Engine, models: &mut Models| {
                 let _ = tx.send(transcribe(e, models, started, &label, offset, &audio, &vocab, &context, want_speaker));
             }));
-            *in_flight += 1;
-            if *in_flight >= IN_FLIGHT {
-                collect(rx.recv()?, out)?;
-                *in_flight -= 1;
+            in_flight += 1;
+            if in_flight >= IN_FLIGHT {
+                out.extend(rx.recv()??);
+                in_flight -= 1;
             }
+            set_progress(engine, id, (done_secs + offset) / total);
             Ok(())
         };
-        let mut err = None;
-        archive::stream(id, source, 0.0, FRAME, |offset, frame| {
-            if let Some((o, a)) = seg.push(offset, frame) {
-                if let Err(e) = send(o, a, &mut out, &mut in_flight) {
-                    err = Some(e);
-                    return false;
-                }
-                set_progress(engine, id, (done_secs + offset) / total);
-            }
-            true
-        })?;
-        if let Some(e) = err {
-            return Err(e);
-        }
-        if let Some((o, a)) = seg.finish() {
-            send(o, a, &mut out, &mut in_flight)?;
-        }
-        while in_flight > 0 {
-            collect(rx.recv()?, &mut out)?;
-            in_flight -= 1;
+        archive::utterances(id, source, 0.0, MAX_SEGMENT_SECS, &mut send)?;
+        for _ in 0..in_flight {
+            out.extend(rx.recv()??);
         }
         done_secs += archive::duration(id, source);
     }
@@ -128,9 +107,14 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
     // Speakers: each word gets the live label of that moment, tidied over the whole meeting.
     let mut lines: Vec<Line> = if speakers::enabled() {
         let tidy = speakers::tidy_labels(id);
+        let mut by_src: HashMap<&str, Vec<&Line>> = HashMap::new();
+        for l in live.iter().filter(|l| !l.is_mark() && l.speaker.as_deref().is_some_and(|s| s != "?")) {
+            by_src.entry(l.src.as_str()).or_default().push(l);
+        }
+        by_src.values_mut().for_each(|v| v.sort_by(|a, b| a.offset.total_cmp(&b.offset)));
         let mut prev: HashMap<String, String> = HashMap::new();
         for w in out.iter_mut().filter(|w| w.src != "me") {
-            let who = live_speaker_at(&live, &w.src, w.offset, w.end.unwrap_or(w.offset))
+            let who = by_src.get(w.src.as_str()).and_then(|ls| live_speaker_at(ls, w.offset, w.end.unwrap_or(w.offset)))
                 .or_else(|| prev.get(&w.src).cloned())
                 .unwrap_or_else(|| "?".into());
             let who = tidy.get(&who).cloned().unwrap_or(who);
@@ -146,10 +130,8 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
 
     let path = store::final_path(id);
     let tmp = path.with_extension("jsonl.tmp");
-    let _ = std::fs::remove_file(&tmp);
-    for l in &lines {
-        store::append_to(&tmp, l);
-    }
+    let text: String = lines.iter().filter_map(|l| serde_json::to_string(l).ok()).map(|l| l + "\n").collect();
+    std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
     Ok(lines.len())
 }
@@ -171,8 +153,7 @@ fn transcribe(e: &Engine, models: &mut Models, started: chrono::DateTime<chrono:
               audio: &[f32], vocab: &str, context: &Mutex<String>, words: bool)
               -> anyhow::Result<Vec<Line>> {
     e.ensure_transcriber(models);
-    let prompt = [vocab, context.lock().as_str()].iter().filter(|s| !s.is_empty()).cloned()
-        .collect::<Vec<_>>().join(" ");
+    let prompt = speech::prompt(vocab, &context.lock());
     let t = models.transcriber.as_mut().ok_or_else(|| anyhow::anyhow!("speech model unavailable"))?;
     let pieces = t.transcribe_pieces(audio, &prompt, false, words)?;
     if pieces.is_empty() {
@@ -182,13 +163,9 @@ fn transcribe(e: &Engine, models: &mut Models, started: chrono::DateTime<chrono:
         let mut c = context.lock();
         c.push(' ');
         c.push_str(&speech::join(&pieces));
-        let keep: String = c.chars().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect();
-        *c = keep;
+        *c = engine::tail(&c, 400);
     }
-    Ok(pieces.into_iter().map(|p| Line {
-        offset: engine::round1(offset + p.start), end: Some(engine::round1(offset + p.end)),
-        clock: engine::clock_at(started, offset + p.start), src: label.to_string(), speaker: None, text: p.text,
-    }).collect())
+    Ok(pieces.into_iter().map(|p| engine::spoken(started, label, offset + p.start, offset + p.end, None, p.text)).collect())
 }
 
 /// Joins words into lines: same source and speaker, no long pause, and not too long.
@@ -213,21 +190,18 @@ fn join_words(mut words: Vec<Line>) -> Vec<Line> {
 }
 
 /// Who the live transcript says was talking at this moment: the live line of the same source
-/// covering most of it, else one ending or starting within a couple of seconds.
-fn live_speaker_at(live: &[Line], src: &str, a: f64, b: f64) -> Option<String> {
+/// covering most of it, else one ending or starting within a couple of seconds. `live` holds
+/// one source's lines that have a speaker, in order.
+fn live_speaker_at(live: &[&Line], a: f64, b: f64) -> Option<String> {
     let mid = (a + b) / 2.0;
-    let mut best: Option<(f64, &String)> = None;
-    for l in live.iter().filter(|l| l.src == src && !l.is_mark()) {
-        let Some(s) = &l.speaker else { continue };
-        if s == "?" {
-            continue;
-        }
-        let (c, d) = (l.offset, l.end.unwrap_or(l.offset));
-        // Distance from the word to the line (0 inside it).
-        let dist = if mid < c { c - mid } else if mid > d { mid - d } else { 0.0 };
-        if dist <= 2.0 && best.is_none_or(|(bd, _)| dist < bd) {
-            best = Some((dist, s));
-        }
-    }
-    best.map(|(_, s)| s.clone())
+    let i = live.partition_point(|l| l.offset <= mid);
+    live[i.saturating_sub(3)..(i + 1).min(live.len())].iter()
+        .map(|l| {
+            let (c, d) = (l.offset, l.end.unwrap_or(l.offset));
+            // Distance from the word to the line (0 inside it).
+            (if mid < c { c - mid } else if mid > d { mid - d } else { 0.0 }, l)
+        })
+        .filter(|(dist, _)| *dist <= 2.0)
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .and_then(|(_, l)| l.speaker.clone())
 }

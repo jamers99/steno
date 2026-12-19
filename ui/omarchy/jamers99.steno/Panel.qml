@@ -28,7 +28,7 @@ BarWidget {
   // The service's state as last written (null: not running).
   property var svc: null
   readonly property string phase: Model.phase(svc)
-  readonly property bool live: phase === "recording" || phase === "muted" || phase === "stopping"
+  readonly property bool live: phase === "recording" || phase === "muted"
   property double nowMs: Date.now()
 
   property bool popupOpen: false
@@ -157,7 +157,7 @@ BarWidget {
     text: (root.phase === "muted" ? "\u{F036D}" : "\u{F044A}")
           + (root.live ? " " + Model.elapsed(root.svc.started_at, root.nowMs) : "")
     foreground: root.phase === "muted" ? root.mutedColor
-              : root.phase === "recording" || root.phase === "stopping" ? root.recordColor
+              : root.phase === "recording" ? root.recordColor
               : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
     dimmed: !root.live
     tooltipText: root.phase === "off" ? strings.t("tooltip.off")
@@ -223,7 +223,6 @@ BarWidget {
           if (root.phase === "off") return strings.t("status.off")
           if (!root.live) return root.shownTitle !== "" ? strings.t("lastMeeting").arg(root.shownTitle) : strings.t("status.idle")
           var parts = [root.phase === "muted" ? strings.t("status.muted")
-                       : root.phase === "stopping" ? strings.t("status.stopping")
                        : strings.t("status.recording") + " " + Model.elapsed(root.svc.started_at, root.nowMs)]
           if (root.svc.in_call) parts.push(root.svc.call_app ? strings.t("mode.callWith").arg(Model.clip(root.svc.call_app, 30)) : strings.t("mode.call"))
           else parts.push(strings.t("mode.room"))
@@ -322,7 +321,6 @@ BarWidget {
         Button {
           text: root.live ? strings.t("action.stop") : strings.t("action.start")
           bordered: true
-          enabled: root.phase !== "stopping"
           onClicked: root.run([root.live ? "stop" : "start"])
         }
         Button {

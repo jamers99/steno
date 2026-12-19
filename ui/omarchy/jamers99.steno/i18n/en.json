@@ -8,7 +8,6 @@
   "status.idle": "Not recording",
   "status.recording": "Recording",
   "status.muted": "Muted — nothing is being captured",
-  "status.stopping": "Finishing the last few seconds…",
   "mode.room": "Room",
   "mode.call": "On a call",
   "mode.callWith": "On a call — %1",
@@ -33,6 +32,5 @@
   "mark.important": "Important",
   "marked": "Marked: %1",
   "speakers": "Speakers",
-  "speaker.namePlaceholder": "Name",
-  "speaker.renameHint": "Type a name and press Enter"
+  "speaker.namePlaceholder": "Name"
 }

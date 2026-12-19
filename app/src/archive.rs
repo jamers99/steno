@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-use crate::audio::RATE;
+use crate::audio::{self, RATE};
+use crate::speech::{FRAME, Segmenter};
 use crate::store;
 
 const CHUNK_SECS: f64 = 60.0;
@@ -130,6 +131,24 @@ pub fn duration(id: &str, source: &str) -> f64 {
     chunks(id, source).last().map(|(start, p)| (start + chunk_len(p)) as f64 / RATE as f64).unwrap_or(0.0)
 }
 
+/// Cuts a saved source into utterances from `from` seconds on, as live recording does.
+pub fn utterances(id: &str, source: &str, from: f64, max_secs: f64,
+                  mut f: impl FnMut(f64, Vec<f32>) -> Result<()>) -> Result<()> {
+    let mut seg = Segmenter::new(max_secs);
+    let mut err = None;
+    stream(id, source, from, FRAME, |offset, frame| match seg.push(offset, frame).map(|(o, a)| f(o, a)) {
+        Some(Err(e)) => {
+            err = Some(e);
+            false
+        }
+        _ => true,
+    })?;
+    if let Some(e) = err {
+        return Err(e);
+    }
+    seg.finish().map_or(Ok(()), |(o, a)| f(o, a))
+}
+
 /// Feeds a source's audio from `from` seconds on, in blocks of `block` samples, to
 /// `f(offset_seconds, samples)`; `f` returns false to stop. Muted stretches are skipped
 /// (chunks) or silent (FLAC).
@@ -144,7 +163,7 @@ pub fn stream(id: &str, source: &str, from: f64, block: usize, mut f: impl FnMut
         for s in r.samples() {
             let s = s?;
             if pos >= from_sample {
-                buf.push(s as f32 / 32768.0);
+                buf.push(audio::sample(s as i16));
                 if buf.len() == block {
                     if !f(start as f64 / RATE as f64, &buf) {
                         return Ok(());
@@ -167,7 +186,7 @@ pub fn stream(id: &str, source: &str, from: f64, block: usize, mut f: impl FnMut
         let skip = from_sample.saturating_sub(start);
         let mut at = start + skip;
         for pair in bytes.chunks_exact(2).skip(skip) {
-            buf.push(i16::from_le_bytes([pair[0], pair[1]]) as f32 / 32768.0);
+            buf.push(audio::sample(i16::from_le_bytes([pair[0], pair[1]])));
             if buf.len() == block {
                 if !f((at + 1 - block) as f64 / RATE as f64, &buf) {
                     return Ok(());

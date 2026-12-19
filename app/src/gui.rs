@@ -46,7 +46,7 @@ async fn op(engine: &Arc<Engine>, name: &'static str, args: Value) -> Result<Val
 
 #[tauri::command]
 async fn get_lines(engine: State<'_, Arc<Engine>>) -> Result<Vec<Line>, String> {
-    let id = engine.snapshot().meeting_id;
+    let id = engine.meeting_id();
     Ok(id.map(|id| crate::store::read_lines(&id)).unwrap_or_default())
 }
 
@@ -76,7 +76,7 @@ async fn mark(engine: State<'_, Arc<Engine>>, tag: String) -> Result<(), String>
 
 #[tauri::command]
 fn mcp_url() -> String {
-    format!("http://127.0.0.1:{}/mcp", server::port())
+    server::url("/mcp")
 }
 
 // ---------------------------------------------------------------- tray
@@ -131,11 +131,8 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
-            "start_stop" => toggle_recording(&engine),
-            "mute" => {
-                let e = engine.clone();
-                std::thread::spawn(move || e.set_muted(e.snapshot().status != "muted"));
-            }
+            "start_stop" => run_op(&engine, if engine.meeting_id().is_some() { "stop" } else { "start" }),
+            "mute" => run_op(&engine, "toggle-mute"),
             "show" => show_window(app),
             "quit" => quit(app),
             _ => {}
@@ -164,15 +161,11 @@ fn update_tray(tray: &Tray, s: &Snapshot) {
     let _ = tray.mute.set_enabled(active);
 }
 
-fn toggle_recording(engine: &Arc<Engine>) {
+fn run_op(engine: &Arc<Engine>, name: &'static str) {
     let e = engine.clone();
     std::thread::spawn(move || {
-        if e.snapshot().status == "idle" {
-            if let Err(err) = e.start(Mode::Auto, "", "", "you", &[], false) {
-                log::warn!("{err}");
-            }
-        } else {
-            e.stop();
+        if let Err(err) = ops::call(&e, name, Value::Null, Caller::User) {
+            log::warn!("{err:#}");
         }
     });
 }
@@ -182,43 +175,7 @@ fn show_window(app: &AppHandle) {
         let _ = w.show();
         let _ = w.unminimize();
         let _ = w.set_focus();
-        float_on_hyprland();
     }
-}
-
-/// Tiling Hyprland would stretch the window across the screen, so the first time it
-/// appears, float it at its normal size in the middle. Other desktops float it anyway.
-fn float_on_hyprland() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none() || DONE.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(|| {
-        // Supports both the Lua dispatchers (Hyprland 0.55+) and the older ones.
-        let dispatch = |lua: String, legacy: &[&str]| {
-            let ok = std::process::Command::new("hyprctl").args(["dispatch", &lua]).output()
-                .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("rror"))
-                .unwrap_or(false);
-            if !ok {
-                let _ = std::process::Command::new("hyprctl").arg("dispatch").args(legacy).output();
-            }
-        };
-        for _ in 0..30 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            let Ok(out) = std::process::Command::new("hyprctl").args(["clients", "-j"]).output() else { return };
-            let clients: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).unwrap_or_default();
-            let Some(c) = clients.iter().find(|c| c["pid"].as_u64() == Some(std::process::id() as u64)) else { continue };
-            if c["floating"].as_bool() == Some(true) {
-                return;
-            }
-            let w = format!("address:{}", c["address"].as_str().unwrap_or_default());
-            dispatch(format!("hl.dsp.window.float({{ window = \"{w}\", action = \"toggle\" }})"), &["togglefloating", &w]);
-            dispatch(format!("hl.dsp.window.resize({{ window = \"{w}\", x = 460, y = 640 }})"),
-                     &["resizewindowpixel", "exact 460 640,", &w]);
-            dispatch(format!("hl.dsp.window.center({{ window = \"{w}\" }})"), &["centerwindow"]);
-            return;
-        }
-    });
 }
 
 fn notify(app: &AppHandle, title: &str, body: &str) {

@@ -8,6 +8,11 @@ use anyhow::Result;
 
 pub const RATE: u32 = 16_000;
 
+/// A 16-bit sample as a float in -1..1.
+pub fn sample(s: i16) -> f32 {
+    s as f32 / 32768.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Mic,
@@ -51,7 +56,7 @@ mod linux {
     use std::process::{Child, ChildStdout, Command, Stdio};
 
     /// Our own capture processes, which hold the mic but aren't a call.
-    const OWN_CAPTURE: &[&str] = &["parec", "pacat", "pw-record", "pw-cat", "pw-loopback", "steno", "live-meeting"];
+    const OWN_CAPTURE: &[&str] = &["parec", "pacat", "pw-record", "pw-cat", "pw-loopback", "steno"];
 
     fn which(cmd: &str) -> bool {
         std::env::var_os("PATH")
@@ -124,7 +129,7 @@ mod linux {
                 return Ok(false);
             }
             for (o, b) in out.iter_mut().zip(self.buf.chunks_exact(2)) {
-                *o = i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0;
+                *o = sample(i16::from_le_bytes([b[0], b[1]]));
             }
             Ok(true)
         }
