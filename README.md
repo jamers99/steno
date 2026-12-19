@@ -5,7 +5,7 @@ Real-time meeting transcription for Claude, on your own computer. Steno Live lis
 - **Nothing leaves your computer.** Speech is transcribed with Whisper (whisper.cpp) and voices are told apart with a local voiceprint model (sherpa-onnx). Only transcript text reaches Claude, when you ask.
 - **It doesn't lose a meeting.** Audio and transcript lines are saved to disk as they're heard. If the computer or the service crashes, the meeting is picked up from the saved audio when it starts again, and you can continue it.
 - **Who said what.** In a room, voices are labelled S1, S2… as people talk. Name them once ("S2 is Beth") and, if you choose, they're recognized in later meetings.
-- **A better transcript afterwards.** When a meeting stops, the saved audio is transcribed once more with the whole meeting as context, for better names, numbers and speaker labels. The live transcript stays as it was.
+- **A better transcript afterwards.** When a meeting stops, the saved audio is transcribed once more with the whole meeting as context, for better names and numbers, and stray speaker labels are tidied up. The live transcript stays as it was.
 - **You always know when it's recording.** On Omarchy, a dot in the bar is red while recording, amber while muted, with the elapsed time.
 
 ## How it fits together
@@ -93,7 +93,7 @@ In the default **auto** mode it listens to your mic and your computer's audio ou
 
 You can also pick **room** (mic only) or **call**.
 
-Labels can be wrong when people talk over each other or with one far-off laptop mic. Naming a speaker only relabels that meeting. Saving their voice (`--remember`, or tell Claude to) stores a voiceprint in `voices/` so they're recognized next time. `steno forget <name>` deletes it.
+A new speaker needs about 3 seconds of speech; shorter bits go to whoever they sound closest to. Labels can be wrong when people talk over each other, and one person doing different voices is still one voice to it. Naming a speaker only relabels that meeting. Saving their voice (`--remember`, or tell Claude to) stores a voiceprint in `voices/` so they're recognized next time. `steno forget <name>` deletes it.
 
 ### Markers
 
