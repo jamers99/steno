@@ -179,10 +179,18 @@ fn link(target: &Path, link: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Installed by version (mise: `.../installs/steno/0.6.0/steno`, with a `latest` link
+/// beside the version folder), the path through `latest`, so an upgrade only needs a restart.
+fn stable_path(exe: PathBuf) -> PathBuf {
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) else { return exe };
+    let latest = dir.with_file_name("latest");
+    if latest.canonicalize().is_ok_and(|l| l == dir) { latest.join(name) } else { exe }
+}
+
 pub fn install() -> Result<()> {
     anyhow::ensure!(cfg!(target_os = "linux"), "`steno install` sets up a systemd user service, so it's Linux only. \
                                                 On Windows, start the app at login instead.");
-    let exe = std::env::current_exe()?.canonicalize()?;
+    let exe = stable_path(std::env::current_exe()?.canonicalize()?);
     link(&exe, &bin_link())?;
     println!("✓ {} → {}", bin_link().display(), exe.display());
 
@@ -280,6 +288,27 @@ pub fn uninstall() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn versioned_installs_go_through_latest() {
+        let root = std::env::temp_dir().join(format!("steno-stable-path-{}", std::process::id()));
+        let version = root.join("0.6.0");
+        std::fs::create_dir_all(&version).unwrap();
+        std::fs::write(version.join("steno"), "").unwrap();
+        let exe = version.join("steno").canonicalize().unwrap();
+        // No `latest` beside it (a build folder): the path is kept.
+        assert_eq!(stable_path(exe.clone()), exe);
+        std::os::unix::fs::symlink("./0.6.0", root.join("latest")).unwrap();
+        assert_eq!(stable_path(exe.clone()), exe.parent().unwrap().with_file_name("latest").join("steno"));
+        // `latest` pointing at another version: the path is kept.
+        std::fs::create_dir_all(root.join("0.7.0")).unwrap();
+        std::fs::remove_file(root.join("latest")).unwrap();
+        std::os::unix::fs::symlink("./0.7.0", root.join("latest")).unwrap();
+        assert_eq!(stable_path(exe.clone()), exe);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
 
     #[test]
     fn parses_words_into_arguments() {
