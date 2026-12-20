@@ -29,4 +29,4 @@ Point the CLI at it with the same `STENO_HOME` and `STENO_PORT`. `STENO_TEST_KEE
 
 ## Releases
 
-Bump the version in `app/Cargo.toml`, plus `ui/omarchy/jamers99.steno/manifest.json` or `plugin/.claude-plugin/plugin.json` if those changed. Push to `main`, wait for CI, then publish a GitHub release tagged `vX.Y.Z`; the release workflow attaches CI's build. Installs through mise pick it up with `mise up`, and the service restarts into it on its own.
+Bump the version in `app/Cargo.toml`, plus `ui/omarchy/jamers99.steno/manifest.json` or `plugin/.claude-plugin/plugin.json` if those changed. Push to `main`, wait for CI, then publish a GitHub release tagged `vX.Y.Z`; the release workflow attaches CI's build. Installs through mise pick it up with `mise up`, and the service restarts into it on its own. mise holds back releases for their first 24 hours, so to install one right away (for example to check a release you just made) run `MISE_MINIMUM_RELEASE_AGE=0 mise up`. `omarchy update` already does this.
