@@ -7,7 +7,8 @@ Wants=pipewire-pulse.service
 
 [Service]
 ExecStart=@BIN@ serve
-Restart=on-failure
+# always: it also exits cleanly to restart into a newly installed version.
+Restart=always
 RestartSec=3
 # Let a meeting in progress finish transcribing its last words before stopping.
 TimeoutStopSec=90

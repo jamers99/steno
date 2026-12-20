@@ -187,6 +187,38 @@ fn stable_path(exe: PathBuf) -> PathBuf {
     if latest.canonicalize().is_ok_and(|l| l == dir) { latest.join(name) } else { exe }
 }
 
+/// Writes the bar widget's files where they differ. True if any changed.
+fn write_widget() -> Result<bool> {
+    let mut changed = false;
+    for (name, text) in WIDGET_FILES {
+        let path = widget_dir().join(name);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
+            std::fs::write(&path, text)?;
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+/// At service start: bring an installed bar widget up to this version (after an upgrade).
+pub fn refresh_widget() {
+    if widget_dir().join("manifest.json").exists() {
+        match write_widget() {
+            Ok(true) => log::info!("updated the bar widget"),
+            Ok(false) => {}
+            Err(e) => log::warn!("can't update the bar widget: {e:#}"),
+        }
+    }
+}
+
+/// True once `~/.local/bin/steno` points at a different binary than this one, as after
+/// `mise up` moves `latest` to a new version.
+pub fn upgraded() -> bool {
+    let (Ok(linked), Ok(me)) = (bin_link().canonicalize(), std::env::current_exe()) else { return false };
+    me.canonicalize().map_or(true, |me| me != linked)
+}
+
 pub fn install() -> Result<()> {
     anyhow::ensure!(cfg!(target_os = "linux"), "`steno install` sets up a systemd user service, so it's Linux only. \
                                                 On Windows, start the app at login instead.");
@@ -204,17 +236,8 @@ pub fn install() -> Result<()> {
 
     if dirs::config_dir().is_some_and(|c| c.join("omarchy").is_dir()) {
         let was_installed = widget_dir().join("manifest.json").exists();
-        let dir = widget_dir();
-        let mut changed = false;
-        for (name, text) in WIDGET_FILES {
-            let path = dir.join(name);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
-                std::fs::write(&path, text)?;
-                changed = true;
-            }
-        }
-        println!("✓ Omarchy bar widget in {}", dir.display());
+        let changed = write_widget()?;
+        println!("✓ Omarchy bar widget in {}", widget_dir().display());
         // The shell notices a new plugin folder within a second or two; enabling it before
         // then fails, so try for a few seconds.
         let mut on_bar = false;

@@ -82,6 +82,19 @@ fn default_action() -> i32 {
     }
 }
 
+/// Recording, recovering, or still finishing a meeting (`id`: compressing its audio or
+/// waiting for the after-meeting pass).
+fn busy(engine: &Engine, id: Option<&str>) -> bool {
+    let s = engine.snapshot();
+    let finishing = id.is_some_and(|id| {
+        let queued = store::get_meta(id).get("final").and_then(|f| f["status"].as_str()) == Some("queued");
+        let compressing = std::fs::read_dir(archive::audio_dir(id))
+            .map(|rd| rd.filter_map(|x| x.ok()).any(|x| x.path().is_dir())).unwrap_or(false);
+        queued || compressing
+    });
+    s.status != "idle" || s.finalizing.is_some() || !s.recovering.is_empty() || finishing
+}
+
 fn serve(args: &[String]) -> i32 {
     let mut test_inputs = vec![];
     let mut preload = false;
@@ -122,6 +135,20 @@ fn serve(args: &[String]) -> i32 {
     engine.recover();
     rt.spawn(server::serve_on(listener, engine.clone()));
     let done = std::sync::Arc::new(tokio::sync::Notify::new());
+    if !testing {
+        cli::refresh_widget();
+        // After an upgrade (`mise up`, which `omarchy update` runs), exit once nothing is
+        // being recorded or finished, and systemd starts the new version.
+        let (e, done) = (engine.clone(), done.clone());
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+            if cli::upgraded() && !busy(&e, store::latest_meeting_id().as_deref()) {
+                log::info!("a new version is installed; restarting into it");
+                done.notify_one();
+                return;
+            }
+        });
+    }
     if testing {
         let resume = store::env("TEST_RESUME").is_some();
         let id = match engine.start(Mode::Auto, "test", "", "test", &test_inputs, resume) {
@@ -136,12 +163,7 @@ fn serve(args: &[String]) -> i32 {
             let (e, done) = (engine.clone(), done.clone());
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
-                let s = e.snapshot();
-                let final_status = store::get_meta(&id).get("final").and_then(|f| f["status"].as_str().map(String::from));
-                let compressing = std::fs::read_dir(archive::audio_dir(&id))
-                    .map(|rd| rd.filter_map(|x| x.ok()).any(|x| x.path().is_dir())).unwrap_or(false);
-                if s.status == "idle" && s.finalizing.is_none() && s.recovering.is_empty() && !compressing
-                    && final_status.as_deref() != Some("queued") {
+                if !busy(&e, Some(&id)) {
                     done.notify_one();
                     return;
                 }
