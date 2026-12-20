@@ -4,7 +4,7 @@ Live meeting transcription for Claude, on your own computer. It listens to a mee
 
 - **Local.** Whisper does the transcription and sherpa-onnx tells the voices apart, both on your computer. Claude only sees the transcript text.
 - **Saved as you go.** Audio and transcript go to disk the moment they're heard. If the battery dies or the computer restarts mid-meeting, Steno picks up from the saved audio when it starts again.
-- **Who said what.** Speakers are labelled S1, S2… Name one once ("S2 is Beth") and it can recognize them in later meetings.
+- **Who said what.** Each voice gets a label (S1, S2…). Give a label a name ("S2 is Beth"), and save their voice if you want them recognized in later meetings.
 - **Better transcript afterwards.** When a meeting stops, the saved audio is transcribed again with the whole meeting as context.
 
 ## Parts
@@ -43,7 +43,7 @@ claude plugin install steno@jamers99
 ## Using it
 
 - **Claude Code:** run `/steno:start` (or `/steno:start room STP board`), then just ask questions. `/steno:stop` ends the meeting and offers a recap.
-- **Bar:** click the dot for the transcript, start/stop, mute, markers and speaker names. Middle-click mutes.
+- **Bar:** click the dot for the transcript, start/stop, mute, markers, the meeting's title and speaker names. Middle-click mutes.
 - **CLI:** `steno help` lists every command. For example:
 
 ```bash
@@ -51,13 +51,16 @@ steno start [title] [mode=room|call|auto]
 steno stop
 steno toggle-mute
 steno mark action                   # or decision, important
+steno rename "STP board"
 steno name speaker=S2 name=Beth [--remember]
 ```
 
-**Modes.** By default, Steno listens to the mic and the computer's audio:
+**Rooms and calls.** Steno records the mic and the computer's audio, and notices when a call app (Teams, Zoom, Meet…) is using the mic:
 
-- While a call app is using the mic, your voice is labelled **Me** and the other side **Remote**.
-- Otherwise, voices on the mic are labelled **S1**, **S2**…
+- **In a room** (no call), everyone is on the mic, and each voice gets its own label: S1, S2… The computer's audio is ignored.
+- **On a call**, your mic is **Me** and the call audio is **Remote**. If several people talk on the call, their voices are split into Remote S1, Remote S2…
+
+A saved voice shows up as the person's name instead of a label. `mode=room` or `mode=call` skips the call detection.
 
 **Markers.** `steno mark` (or the bar buttons) adds a timestamped ★ line to the transcript. Claude covers each one in the recap.
 
@@ -71,7 +74,9 @@ Everything is under `~/.local/share/steno/` (or `STENO_HOME`):
 meetings/<id>/transcript.jsonl         live transcript, saved line by line
 meetings/<id>/transcript.final.jsonl   improved transcript, made after the meeting
 meetings/<id>/audio/                   audio, deleted after 30 days
-voices/  series/  models/
+voices/                                saved voices
+series/                                names and terms for recurring meetings (start with series=<name>)
+models/                                speech and voice models
 ```
 
 ## Settings
