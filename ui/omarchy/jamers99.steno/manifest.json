@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "jamers99.steno",
   "name": "Steno Live",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "author": "jamers99",
   "license": "MIT",
   "description": "Steno Live meeting transcription in the bar: whether it's recording, the live transcript, and quick controls.",

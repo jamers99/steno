@@ -26,7 +26,7 @@ jobs:
 
       - name: Unit tests
         working-directory: app
-        run: cargo test --release --features vulkan
+        run: scripts/build-gpu.sh test
 
       - name: Bar widget tests
         run: node ui/omarchy/jamers99.steno/tests/model.test.mjs

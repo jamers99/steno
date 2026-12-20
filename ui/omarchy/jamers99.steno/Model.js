@@ -81,6 +81,6 @@ function hue(label) {
 }
 
 // A speaker name is passed to the CLI as one argument (never through a shell); keep it tidy.
-function cleanName(name) {
-  return String(name || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 40)
+function cleanName(name, max) {
+  return String(name || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, max || 40)
 }

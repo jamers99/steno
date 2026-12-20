@@ -125,6 +125,8 @@ pub fn all() -> &'static [Op] {
             "Give a speaker label (like S2) a person's name in a meeting's transcript. With \
              remember: true, also save their voice so they're recognized automatically next time \
              (ask the user first)."),
+        op!("rename", Some("rename_meeting"), Some("title"), RenameArgs, rename,
+            "Change a meeting's title (the active meeting unless one is given)."),
         op!("forget", Some("forget_voice"), Some("name"), ForgetArgs, forget_voice,
             "Delete a saved voice, so that person is no longer recognized."),
         op!("series", Some("list_series"), None, NoArgs, list_series,
@@ -239,6 +241,15 @@ pub struct NameArgs {
     #[serde(default)]
     pub remember: Option<bool>,
     /// Id of a past meeting from list_meetings; empty means the active or most recent one.
+    #[serde(default)]
+    pub meeting: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+pub struct RenameArgs {
+    /// The new title.
+    pub title: String,
+    /// Meeting id (default: the active or latest meeting).
     #[serde(default)]
     pub meeting: Option<String>,
 }
@@ -590,6 +601,14 @@ fn name_speaker(engine: &Arc<Engine>, a: NameArgs, _: Caller) -> Result<Output> 
     Ok(Output::with(text, json!({ "meeting": id, "speaker": speaker, "name": name })))
 }
 
+fn rename(engine: &Arc<Engine>, a: RenameArgs, _: Caller) -> Result<Output> {
+    let id = pick_meeting(engine, a.meeting)?;
+    let title = a.title.trim();
+    anyhow::ensure!(!title.is_empty(), "The title can't be empty.");
+    engine.set_title(&id, title);
+    Ok(Output::with(format!("The meeting is now called '{title}'."), json!({ "meeting": id, "title": title })))
+}
+
 fn forget_voice(_: &Arc<Engine>, a: ForgetArgs, _: Caller) -> Result<Output> {
     Ok(Output::text(if speakers::forget_voice(&a.name)? {
         format!("Deleted {}'s saved voice.", a.name)
@@ -674,6 +693,6 @@ fn lines(engine: &Arc<Engine>, a: LinesArgs, _: Caller) -> Result<Output> {
         "mark": l.is_mark(),
     })).collect();
     let text = store::format_lines(&all[since..], &names);
-    Ok(Output::with(text, json!({ "meeting": id, "title": title_of(&id), "total": all.len(), "since": since,
+    Ok(Output::with(text, json!({ "meeting": id, "title": store::meta_str(&store::get_meta(&id), "title"), "total": all.len(), "since": since,
                                   "lines": rows, "names": names, "tags": MARK_TAGS })))
 }

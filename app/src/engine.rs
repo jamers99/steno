@@ -477,6 +477,15 @@ impl Engine {
         true
     }
 
+    /// Renames a meeting, the live one included.
+    pub fn set_title(&self, id: &str, title: &str) {
+        if let Some(m) = self.meeting.lock().as_mut().filter(|m| m.id == id) {
+            m.title = Some(title.to_string());
+        }
+        store::update_meta(id, json!({ "title": title }));
+        self.emit(Event::State);
+    }
+
     /// Adds a marker (action item, decision, important) at the current moment.
     pub fn mark(&self, tag: &str) -> Result<Line> {
         let tag = tag.trim().to_lowercase();

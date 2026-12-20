@@ -31,4 +31,7 @@ if [[ -z "${VULKAN_SDK:-}" ]]; then
 fi
 command -v glslc >/dev/null || { echo "glslc not found: install shaderc (Arch) or glslc (Debian/Ubuntu)" >&2; exit 1; }
 
-cargo build --release --features vulkan "$@"
+# `build-gpu.sh test` runs the unit tests with the same setup.
+cmd=build
+[[ ${1:-} == test ]] && { cmd=test; shift; }
+cargo "$cmd" --release --features vulkan "$@"

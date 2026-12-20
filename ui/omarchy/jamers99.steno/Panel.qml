@@ -206,13 +206,38 @@ BarWidget {
         }
 
         Label {
+          visible: root.shownMeeting === ""
           width: parent.width - Style.space(18)
           font.pixelSize: Style.font.subtitle
           font.bold: true
-          elide: Text.ElideRight
           wrapMode: Text.NoWrap
-          text: root.live ? (root.svc.title ? Model.clip(root.svc.title, 80) : strings.t("title.untitled"))
-                          : "Steno Live"
+          text: "Steno Live"
+        }
+
+        // The meeting's title: click to rename it, Enter to save.
+        TextField {
+          id: titleField
+          visible: root.shownMeeting !== ""
+          width: parent.width - Style.space(18)
+          anchors.verticalCenter: parent.verticalCenter
+          foreground: root.textColor
+          font.pixelSize: Style.font.subtitle
+          font.bold: true
+          placeholderText: strings.t("title.untitled")
+          background.opacity: activeFocus || hovered ? 1 : 0
+          maximumLength: 120
+          readonly property string current: root.live ? (root.svc.title || "") : root.shownTitle
+          onCurrentChanged: if (!activeFocus) text = current
+          Component.onCompleted: text = current
+          onAccepted: {
+            var title = Model.cleanName(text, 120)
+            if (title !== "" && title !== current) {
+              root.run(["rename", "title=" + title, "meeting=" + root.shownMeeting])
+              root.shownTitle = title
+            }
+            focus = false
+          }
+          onActiveFocusChanged: if (!activeFocus) text = current
         }
       }
 
@@ -221,7 +246,7 @@ BarWidget {
         color: root.dimText
         text: {
           if (root.phase === "off") return strings.t("status.off")
-          if (!root.live) return root.shownTitle !== "" ? strings.t("lastMeeting").arg(root.shownTitle) : strings.t("status.idle")
+          if (!root.live) return root.shownMeeting !== "" ? strings.t("lastMeeting") : strings.t("status.idle")
           var parts = [root.phase === "muted" ? strings.t("status.muted")
                        : strings.t("status.recording") + " " + Model.elapsed(root.svc.started_at, root.nowMs)]
           if (root.svc.in_call) parts.push(root.svc.call_app ? strings.t("mode.callWith").arg(Model.clip(root.svc.call_app, 30)) : strings.t("mode.call"))
