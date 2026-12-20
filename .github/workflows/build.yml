@@ -23,9 +23,10 @@ jobs:
 
       - name: Build (Vulkan GPU)
         working-directory: app
-        # sherpa-onnx downloads its library into target/sherpa-onnx-prebuilt/, which the
-        # cache doesn't keep: make its build script run again so the library is there.
+        # sherpa-onnx downloads its library into target/sherpa-onnx-prebuilt/, and the cache
+        # keeps that folder without the library files: download it again on every run.
         run: |
+          rm -rf target/sherpa-onnx-prebuilt
           cargo clean --release -p sherpa-onnx-sys
           scripts/build-gpu.sh
 
