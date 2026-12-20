@@ -229,7 +229,7 @@ pub fn install() -> Result<()> {
     }
     register_mcp();
     println!("\nFor transcript lines in each message, add the Claude Code plugin (once):");
-    println!("  /plugin marketplace add jamers99/live-meeting   then   /plugin install steno@jamers99");
+    println!("  /plugin marketplace add jamers99/steno   then   /plugin install steno@jamers99");
     Ok(())
 }
 

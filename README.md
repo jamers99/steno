@@ -54,7 +54,7 @@ The speech model is downloaded the first time a meeting starts (about 570 MB on 
 ### The Claude Code plugin
 
 ```bash
-claude plugin marketplace add jamers99/live-meeting
+claude plugin marketplace add jamers99/steno
 claude plugin install steno@jamers99
 ```
 
@@ -105,7 +105,7 @@ A series (`series/<name>.json`) holds the names and terms that come up in a recu
 
 ## Where things are saved
 
-Everything is under `~/.local/share/steno/` (`%LOCALAPPDATA%\steno` on Windows; `STENO_HOME` to move it). Data from the old Live Meeting app (`~/.local/share/live-meeting`) is moved here the first time it runs.
+Everything is under `~/.local/share/steno/` (`%LOCALAPPDATA%\steno` on Windows; `STENO_HOME` to move it).
 
 ```
 meetings/<id>/
