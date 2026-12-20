@@ -3,7 +3,7 @@
 Live meeting transcription for Claude, on your own computer. It listens to a meeting in a room or on a call, transcribes it locally, and tells the voices apart. You can ask Claude about what was just said while the meeting is still going.
 
 - **Local.** Whisper does the transcription and sherpa-onnx tells the voices apart, both on your computer. Claude only sees the transcript text.
-- **Crash-safe.** Audio and transcript are saved as they're heard. After a crash, the meeting is recovered from the saved audio.
+- **Saved as you go.** Audio and transcript go to disk the moment they're heard. If the battery dies or the computer restarts mid-meeting, Steno picks up from the saved audio when it starts again.
 - **Who said what.** Speakers are labelled S1, S2… Name one once ("S2 is Beth") and it can recognize them in later meetings.
 - **Better transcript afterwards.** When a meeting stops, the saved audio is transcribed again with the whole meeting as context.
 
