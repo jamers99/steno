@@ -3,6 +3,15 @@ name: Build
 on:
   push:
     branches: [main]
+    # Skip changes nothing here builds or tests: docs, the license and the Claude Code
+    # plugin. The skills are Markdown too, but they're compiled into the binary.
+    paths:
+      - "**"
+      - "!**/*.md"
+      - "!LICENSE"
+      - "!plugin/**"
+      - "!.claude-plugin/**"
+      - "app/skills/**"
   workflow_dispatch:
   workflow_call: # the release workflow builds with this when CI has no build of the tagged commit
 
