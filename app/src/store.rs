@@ -1,57 +1,110 @@
 //! Meeting storage on disk.
 //!
-//! Layout (`~/.local/share/live-meeting` on Linux, `%LOCALAPPDATA%\live-meeting` on Windows):
+//! Layout (`~/.local/share/steno` on Linux, `%LOCALAPPDATA%\steno` on Windows):
 //!
 //! ```text
-//! meetings/<id>/meta.json         title, mode, started/stopped, status, stats
-//! meetings/<id>/transcript.jsonl  one utterance per line
-//! meetings/<id>/cursors/<s>.json  {"line": N}  lines already handed to each Claude session
-//! models/                         downloaded speech models
-//! vocabulary.txt                  optional names/terms, one per line
+//! meetings/<id>/meta.json              title, mode, started/stopped, status, stats
+//! meetings/<id>/transcript.jsonl       one utterance (or marker) per line, written as it's heard
+//! meetings/<id>/transcript.final.jsonl the improved transcript made after the meeting
+//! meetings/<id>/speakers.json          {"S2": "Beth"}  names given to this meeting's speakers
+//! meetings/<id>/audio/                 the recorded audio (see archive.rs)
+//! meetings/<id>/cursors/<s>.json       {"line": N}  lines already handed to each Claude session
+//! models/                              downloaded speech and speaker models
+//! voices/<name>.json                   saved voiceprints, to recognize people in later meetings
+//! series/<slug>.json                   recurring meetings: vocabulary and expected people
+//! skills/                              the Claude skills this app serves (rewritten at startup)
+//! vocabulary.txt                       optional names/terms, one per line
 //! ```
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 pub const MERGE_GAP_SEC: f64 = 1.5;
+pub const APP_DIR: &str = "steno";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A setting from the environment: `STENO_<NAME>`.
+pub fn env(name: &str) -> Option<String> {
+    std::env::var(format!("STENO_{name}")).ok().filter(|v| !v.is_empty())
+}
+
+/// An on/off setting; anything but off/0/false counts as on.
+pub fn env_on(name: &str) -> bool {
+    !matches!(env(name).as_deref(), Some("off" | "0" | "false"))
+}
+
+pub fn env_f64(name: &str, default: f64) -> f64 {
+    env(name).and_then(|v| v.parse().ok()).unwrap_or(default)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Line {
     pub offset: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<f64>,
     #[serde(default)]
     pub clock: String,
+    /// me | remote | room | mark (or a test label)
     pub src: String,
+    /// Who spoke, from voice identification: "S2", "Remote S1", or a saved voice's name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     pub text: String,
 }
 
+impl Line {
+    pub fn is_mark(&self) -> bool {
+        self.src == "mark"
+    }
+}
+
 pub fn data_dir() -> PathBuf {
-    let root = std::env::var_os("LIVE_MEETING_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("live-meeting"));
-    let _ = fs::create_dir_all(root.join("meetings"));
-    root
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = env("HOME").map(PathBuf::from)
+            .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR));
+        let _ = fs::create_dir_all(root.join("meetings"));
+        root
+    })
+    .clone()
+}
+
+fn sub_dir(name: &str) -> PathBuf {
+    let d = data_dir().join(name);
+    let _ = fs::create_dir_all(&d);
+    d
 }
 
 pub fn models_dir() -> PathBuf {
-    let d = data_dir().join("models");
-    let _ = fs::create_dir_all(&d);
-    d
+    sub_dir("models")
+}
+
+pub fn voices_dir() -> PathBuf {
+    sub_dir("voices")
+}
+
+pub fn series_dir() -> PathBuf {
+    sub_dir("series")
 }
 
 pub fn meeting_dir(id: &str) -> PathBuf {
     data_dir().join("meetings").join(id)
 }
 
+pub fn slug(text: &str, max: usize) -> String {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.join("-").chars().take(max).collect()
+}
+
 pub fn new_meeting_id(title: &str) -> String {
     let stamp = chrono::Local::now().format("%Y-%m-%d_%H%M%S").to_string();
-    let re = regex::Regex::new(r"[^a-z0-9]+").unwrap();
-    let slug: String = re.replace_all(&title.to_lowercase(), "-").trim_matches('-').chars().take(40).collect();
+    let slug = slug(title, 40);
     if slug.is_empty() { stamp } else { format!("{stamp}_{slug}") }
 }
 
@@ -72,6 +125,11 @@ pub fn latest_meeting_id() -> Option<String> {
     list_meeting_ids().pop()
 }
 
+/// Rejects ids that would reach outside the meetings folder.
+pub fn valid_meeting(id: &str) -> bool {
+    !id.is_empty() && !id.contains(['/', '\\']) && !id.starts_with('.') && meeting_dir(id).is_dir()
+}
+
 // ---------- json helpers ----------
 
 pub fn read_json(path: &Path) -> Option<Value> {
@@ -80,7 +138,7 @@ pub fn read_json(path: &Path) -> Option<Value> {
 
 pub fn write_json(path: &Path, data: &Value) -> std::io::Result<()> {
     let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_string_pretty(data)?)?;
+    fs::write(&tmp, serde_json::to_string(data)?)?;
     fs::rename(tmp, path)
 }
 
@@ -89,6 +147,10 @@ pub fn get_meta(id: &str) -> Map<String, Value> {
         Some(Value::Object(m)) => m,
         _ => Map::new(),
     }
+}
+
+pub fn meta_str(meta: &Map<String, Value>, key: &str) -> String {
+    meta.get(key).and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
 
 pub fn update_meta(id: &str, fields: Value) {
@@ -101,14 +163,20 @@ pub fn update_meta(id: &str, fields: Value) {
 
 // ---------- transcript ----------
 
+/// Appends one line and flushes it to disk, so a crash loses nothing already transcribed.
 pub fn append_line(id: &str, line: &Line) {
-    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(meeting_dir(id).join("transcript.jsonl")) {
+    append_to(&meeting_dir(id).join("transcript.jsonl"), line);
+}
+
+pub fn append_to(path: &Path, line: &Line) {
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{}", serde_json::to_string(line).unwrap_or_default());
+        let _ = f.sync_data();
     }
 }
 
-pub fn read_lines(id: &str) -> Vec<Line> {
-    let Ok(text) = fs::read_to_string(meeting_dir(id).join("transcript.jsonl")) else {
+fn read_jsonl(path: &Path) -> Vec<Line> {
+    let Ok(text) = fs::read_to_string(path) else {
         return vec![];
     };
     let mut out = vec![];
@@ -121,12 +189,82 @@ pub fn read_lines(id: &str) -> Vec<Line> {
     out
 }
 
+/// The live transcript, as it was written during the meeting.
+pub fn read_lines(id: &str) -> Vec<Line> {
+    read_jsonl(&meeting_dir(id).join("transcript.jsonl"))
+}
+
+pub fn final_path(id: &str) -> PathBuf {
+    meeting_dir(id).join("transcript.final.jsonl")
+}
+
+/// The best transcript available: the improved one once the after-meeting pass has
+/// finished, else the live one. The bool says whether it's the improved one.
+pub fn best_lines(id: &str) -> (Vec<Line>, bool) {
+    if get_meta(id).get("final").and_then(|f| f["status"].as_str()) == Some("done") {
+        let lines = read_jsonl(&final_path(id));
+        if !lines.is_empty() {
+            return (lines, true);
+        }
+    }
+    (read_lines(id), false)
+}
+
+// ---------- speakers ----------
+
+/// Names given to a meeting's speakers ("S2" → "Beth").
+pub type Names = HashMap<String, String>;
+
+pub fn speaker_names(id: &str) -> Names {
+    read_json(&meeting_dir(id).join("speakers.json"))
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+pub fn set_speaker_name(id: &str, speaker: &str, name: Option<&str>) -> std::io::Result<()> {
+    let mut names = speaker_names(id);
+    match name {
+        Some(n) => names.insert(speaker.to_string(), n.to_string()),
+        None => names.remove(speaker),
+    };
+    write_json(&meeting_dir(id).join("speakers.json"), &json!(names))
+}
+
+pub fn source_label(src: &str) -> &str {
+    match src {
+        "me" => "Me",
+        "remote" => "Remote",
+        "room" => "Room",
+        other => other,
+    }
+}
+
+pub fn mark_label(tag: &str) -> String {
+    match tag {
+        "action" => "Action item".into(),
+        "decision" => "Decision".into(),
+        "important" => "Important".into(),
+        other => {
+            let mut c = other.chars();
+            c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
+        }
+    }
+}
+
+/// Who said a line, as shown to people and Claude.
+pub fn speaker_of(line: &Line, names: &Names) -> String {
+    match &line.speaker {
+        Some(s) => names.get(s).cloned().unwrap_or_else(|| s.clone()),
+        None => source_label(&line.src).to_string(),
+    }
+}
+
 /// Join consecutive lines from the same speaker split by a short pause.
 pub fn merge_lines(lines: &[Line]) -> Vec<Line> {
     let mut out: Vec<Line> = vec![];
     for ln in lines {
         if let Some(prev) = out.last_mut() {
-            if prev.src == ln.src {
+            if !ln.is_mark() && !prev.is_mark() && prev.src == ln.src && prev.speaker == ln.speaker {
                 if let Some(end) = prev.end {
                     if ln.offset - end <= MERGE_GAP_SEC {
                         prev.text = format!("{} {}", prev.text.trim_end(), ln.text.trim());
@@ -141,21 +279,17 @@ pub fn merge_lines(lines: &[Line]) -> Vec<Line> {
     out
 }
 
-pub fn speaker(src: &str) -> &str {
-    match src {
-        "me" => "Me",
-        "remote" => "Remote",
-        "room" => "Room",
-        other => other,
+pub fn format_line(l: &Line, names: &Names) -> String {
+    if l.is_mark() {
+        format!("[{}] ★ {}", l.clock, mark_label(&l.text))
+    } else {
+        format!("[{}] {}: {}", l.clock, speaker_of(l, names), l.text.trim())
     }
 }
 
-pub fn format_lines(lines: &[Line]) -> String {
-    merge_lines(lines)
-        .iter()
-        .map(|l| format!("[{}] {}: {}", l.clock, speaker(&l.src), l.text.trim()))
-        .collect::<Vec<_>>()
-        .join("\n")
+/// Lines (already merged or not) as text, one per line.
+pub fn format_lines(lines: &[Line], names: &Names) -> String {
+    merge_lines(lines).iter().map(|l| format_line(l, names)).collect::<Vec<_>>().join("\n")
 }
 
 /// Transcript lines `reader` hasn't seen yet; advances its cursor. Each Claude session that
@@ -174,17 +308,110 @@ pub fn take_new_lines(id: &str, reader: &str) -> Vec<Line> {
     lines[seen..].to_vec()
 }
 
-pub fn lines_since_minutes(id: &str, minutes: f64) -> Vec<Line> {
-    let lines = read_lines(id);
-    match lines.last() {
-        Some(last) if minutes > 0.0 => {
-            let from = last.offset - minutes * 60.0;
-            lines.into_iter().filter(|l| l.offset >= from).collect()
+// ---------- paging ----------
+
+#[derive(Debug, Default, Clone)]
+pub struct PageQuery {
+    pub last_minutes: Option<f64>,
+    pub from_minute: Option<f64>,
+    pub to_minute: Option<f64>,
+    /// Index into the (merged) lines of the selected range.
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+    /// Stop adding lines once the text reaches this many characters.
+    pub max_chars: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub text: String,
+    /// Index of the first line shown, within the selected range.
+    pub first: usize,
+    pub shown: usize,
+    pub total: usize,
+    /// Where the next page starts, if there's more.
+    pub next: Option<usize>,
+}
+
+/// A window of a transcript: by minutes from the start, the last N minutes, and/or line
+/// offset and limit. Never cuts lines off silently: `next` says where to continue.
+pub fn page(lines: &[Line], names: &Names, q: &PageQuery) -> Page {
+    let merged = merge_lines(lines);
+    let end_offset = merged.last().map(|l| l.offset).unwrap_or(0.0);
+    let selected: Vec<Line> = merged
+        .into_iter()
+        .filter(|l| q.last_minutes.filter(|m| *m > 0.0).is_none_or(|m| l.offset >= end_offset - m * 60.0))
+        .filter(|l| q.from_minute.is_none_or(|m| l.offset >= m * 60.0))
+        .filter(|l| q.to_minute.is_none_or(|m| l.offset < m * 60.0))
+        .collect();
+    let total = selected.len();
+    let first = q.offset.unwrap_or(0).min(total);
+    let limit = q.limit.filter(|l| *l > 0).unwrap_or(usize::MAX);
+    let mut text = String::new();
+    let mut shown = 0usize;
+    for l in selected.iter().skip(first).take(limit) {
+        let row = format_line(l, names);
+        if shown > 0 && q.max_chars > 0 && text.len() + row.len() + 1 > q.max_chars {
+            break;
         }
-        _ => lines,
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text += &row;
+        shown += 1;
     }
+    let next = (first + shown < total).then_some(first + shown);
+    Page { text, first, shown, total, next }
 }
 
 pub fn vocabulary_file_terms() -> String {
     fs::read_to_string(data_dir().join("vocabulary.txt")).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ln(offset: f64, src: &str, speaker: Option<&str>, text: &str) -> Line {
+        Line { offset, end: Some(offset + 1.0), clock: format!("{offset}"), src: src.into(),
+               speaker: speaker.map(String::from), text: text.into() }
+    }
+
+    #[test]
+    fn merges_same_speaker_only() {
+        let lines = vec![ln(0.0, "room", Some("S1"), "a"), ln(1.5, "room", Some("S1"), "b"),
+                         ln(3.0, "room", Some("S2"), "c"), ln(4.0, "mark", None, "action"),
+                         ln(4.1, "room", Some("S2"), "d")];
+        let m = merge_lines(&lines);
+        assert_eq!(m.len(), 4);
+        assert_eq!(m[0].text, "a b");
+    }
+
+    #[test]
+    fn names_and_marks() {
+        let mut names = Names::new();
+        names.insert("S2".into(), "Beth".into());
+        let lines = vec![ln(0.0, "room", Some("S2"), "hi"), ln(5.0, "mark", None, "action"),
+                         ln(9.0, "me", None, "yo")];
+        let t = format_lines(&lines, &names);
+        assert_eq!(t, "[0] Beth: hi\n[5] ★ Action item\n[9] Me: yo");
+    }
+
+    #[test]
+    fn pages_forward_without_dropping_the_start() {
+        let lines: Vec<Line> = (0..100).map(|i| ln(i as f64 * 10.0, "room", Some(&format!("S{}", i % 2)), "word")).collect();
+        let names = Names::new();
+        let p = page(&lines, &names, &PageQuery { max_chars: 200, ..Default::default() });
+        assert_eq!(p.first, 0);
+        assert!(p.shown > 0 && p.shown < 100);
+        assert_eq!(p.next, Some(p.shown));
+        let p2 = page(&lines, &names, &PageQuery { offset: p.next, max_chars: 200, ..Default::default() });
+        assert_eq!(p2.first, p.shown);
+        let mins = page(&lines, &names, &PageQuery { from_minute: Some(5.0), to_minute: Some(6.0), ..Default::default() });
+        assert_eq!(mins.total, 6);
+        let last = page(&lines, &names, &PageQuery { last_minutes: Some(1.0), ..Default::default() });
+        assert_eq!(last.total, 7);
+        let lim = page(&lines, &names, &PageQuery { limit: Some(3), ..Default::default() });
+        assert_eq!((lim.shown, lim.next), (3, Some(3)));
+    }
 }

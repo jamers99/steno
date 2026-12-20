@@ -17,17 +17,17 @@ pub const VAD_MODEL: &str = "ggml-silero-v5.1.2.bin";
 /// Whether this build can run Whisper on a GPU.
 pub const GPU_BUILD: bool = cfg!(any(feature = "vulkan", feature = "cuda"));
 
-/// Default model: large-v3-turbo on a GPU build, small.en on CPU. `LIVE_MEETING_MODEL`
+/// Default model: large-v3-turbo on a GPU build, small.en on CPU. `STENO_MODEL`
 /// overrides it with a whisper.cpp model name (e.g. `base.en`, `medium.en-q5_0`).
 pub fn whisper_model_name() -> String {
-    std::env::var("LIVE_MEETING_MODEL")
-        .ok()
-        .filter(|s| !s.is_empty())
+    store::env("MODEL")
         .unwrap_or_else(|| if GPU_BUILD { "large-v3-turbo-q5_0".into() } else { "small.en-q5_1".into() })
 }
 
 fn model_url(file: &str) -> String {
-    if file == VAD_MODEL {
+    if file == crate::speakers::EMBEDDING_MODEL {
+        format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/{file}")
+    } else if file == VAD_MODEL {
         format!("{HF}/ggml-org/whisper-vad/resolve/main/{file}")
     } else {
         format!("{HF}/ggerganov/whisper.cpp/resolve/main/{file}")
@@ -145,6 +145,83 @@ pub fn make_vad() -> Box<dyn Vad> {
     }
 }
 
+// ---------------------------------------------------------------- segmenting
+
+pub const VAD_CHUNK: usize = 512;
+pub const FRAME: usize = VAD_CHUNK * 3; // 96 ms
+pub const FRAME_SEC: f64 = FRAME as f64 / RATE as f64;
+const PRE_ROLL_FRAMES: usize = 3; // keep ~300 ms before speech starts
+const END_SILENCE_FRAMES: usize = 6; // ~600 ms of non-speech ends an utterance
+const MIN_SPEECH_FRAMES: usize = 3; // ignore blips shorter than ~300 ms
+const SPEECH_START: f32 = 0.5;
+const SPEECH_KEEP: f32 = 0.35;
+
+/// Cuts a stream of audio frames into utterances using voice activity detection.
+pub struct Segmenter {
+    vad: Box<dyn Vad>,
+    max_frames: usize,
+    seg: Vec<f32>,
+    pre: Vec<(f64, Vec<f32>)>,
+    seg_start: f64,
+    speech_frames: usize,
+    silence: usize,
+    next_offset: Option<f64>,
+}
+
+impl Segmenter {
+    /// `max_secs`: force a cut after this long even if nobody pauses.
+    pub fn new(max_secs: f64) -> Self {
+        Self { vad: make_vad(), max_frames: (max_secs / FRAME_SEC) as usize, seg: vec![], pre: vec![],
+               seg_start: 0.0, speech_frames: 0, silence: 0, next_offset: None }
+    }
+
+    /// Feed one frame of `FRAME` samples starting at `offset` seconds. Returns a finished
+    /// utterance (start offset, audio) when one ends.
+    pub fn push(&mut self, offset: f64, frame: &[f32]) -> Option<(f64, Vec<f32>)> {
+        // A jump in time (muted, or a gap between recordings) ends whatever was being said.
+        let mut done = None;
+        if self.next_offset.is_some_and(|n| (offset - n).abs() > FRAME_SEC / 2.0) {
+            done = self.finish();
+            self.pre.clear();
+        }
+        self.next_offset = Some(offset + FRAME_SEC);
+        let p = self.vad.speech_prob(frame);
+        if !self.seg.is_empty() {
+            self.seg.extend_from_slice(frame);
+            if p > SPEECH_KEEP {
+                self.speech_frames += 1;
+                self.silence = 0;
+            } else {
+                self.silence += 1;
+            }
+            if self.silence >= END_SILENCE_FRAMES || self.seg.len() >= self.max_frames * FRAME {
+                return self.finish().or(done);
+            }
+        } else if p > SPEECH_START {
+            self.seg_start = self.pre.first().map(|(o, _)| *o).unwrap_or(offset);
+            self.seg = self.pre.drain(..).flat_map(|(_, f)| f).collect();
+            self.seg.extend_from_slice(frame);
+            self.speech_frames = 1;
+            self.silence = 0;
+        } else {
+            self.pre.push((offset, frame.to_vec()));
+            if self.pre.len() > PRE_ROLL_FRAMES {
+                self.pre.remove(0);
+            }
+        }
+        done
+    }
+
+    /// End of the stream: whatever is being said now.
+    pub fn finish(&mut self) -> Option<(f64, Vec<f32>)> {
+        let seg = std::mem::take(&mut self.seg);
+        let ok = !seg.is_empty() && self.speech_frames >= MIN_SPEECH_FRAMES;
+        self.speech_frames = 0;
+        self.silence = 0;
+        ok.then_some((self.seg_start, seg))
+    }
+}
+
 // ---------------------------------------------------------------- transcription
 
 const HALLUCINATIONS: &[&str] = &[
@@ -179,15 +256,21 @@ impl Transcriber {
             state,
             device: gpu.map(|(_, name)| name).unwrap_or_else(|| "CPU".into()),
             name: name.into(),
-            language: std::env::var("LIVE_MEETING_LANGUAGE").unwrap_or_else(|_| "en".into()),
+            language: crate::store::env("LANGUAGE").unwrap_or_else(|| "en".into()),
             threads,
         })
     }
 
-    pub fn transcribe(&mut self, audio: &[f32], prompt: &str) -> Result<String> {
+    /// The text of `audio` in pieces (roughly sentences) with their times within it.
+    /// `no_context: false` lets Whisper use the prompt as preceding text (for the
+    /// after-meeting pass, which passes the previous lines).
+    /// `words`: a piece per word (with timestamps), to split the text where speakers change.
+    pub fn transcribe_pieces(&mut self, audio: &[f32], prompt: &str, no_context: bool, words: bool)
+                             -> Result<Vec<Piece>> {
         // whisper.cpp ignores clips under a second, so pad short ones with silence.
         let min = RATE as usize * 11 / 10;
         let padded;
+        let len = audio.len() as f64 / RATE as f64;
         let audio = if audio.len() < min {
             padded = [audio, &vec![0.0; min - audio.len()]].concat();
             &padded[..]
@@ -197,7 +280,7 @@ impl Transcriber {
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         p.set_n_threads(self.threads);
         p.set_language(if self.language.is_empty() { None } else { Some(&self.language) });
-        p.set_no_context(true);
+        p.set_no_context(no_context);
         p.set_suppress_blank(true);
         p.set_print_special(false);
         p.set_print_progress(false);
@@ -206,33 +289,53 @@ impl Transcriber {
         if !prompt.is_empty() {
             p.set_initial_prompt(prompt);
         }
+        if words {
+            p.set_token_timestamps(true);
+            p.set_max_len(1);
+            p.set_split_on_word(true);
+        }
         self.state.full(p, audio).map_err(|e| anyhow::anyhow!("whisper: {e:?}"))?;
-        let mut parts = vec![];
+        let mut pieces = vec![];
         for seg in self.state.as_iter() {
             if seg.no_speech_probability() > 0.8 {
                 continue;
             }
             if let Ok(t) = seg.to_str_lossy() {
-                let t = t.trim().to_string();
-                if !t.is_empty() {
-                    parts.push(t);
+                let text = t.trim().to_string();
+                if !text.is_empty() {
+                    let start = (seg.start_timestamp() as f64 / 100.0).clamp(0.0, len);
+                    let end = (seg.end_timestamp() as f64 / 100.0).clamp(start, len);
+                    pieces.push(Piece { start, end, text });
                 }
             }
         }
-        let text = parts.join(" ").trim().to_string();
-        if HALLUCINATIONS.contains(&text.to_lowercase().as_str()) {
-            return Ok(String::new());
+        if HALLUCINATIONS.contains(&join(&pieces).to_lowercase().as_str()) {
+            return Ok(vec![]);
         }
-        Ok(text)
+        Ok(pieces)
     }
 }
+
+/// Part of a transcribed utterance: its text and when it was said, in seconds from the
+/// start of the utterance.
+#[derive(Debug, Clone)]
+pub struct Piece {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+pub fn join(pieces: &[Piece]) -> String {
+    pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ").trim().to_string()
+}
+
 
 /// The GPU Whisper will run on (device index and a display name), if this build supports
 /// one and it's present. Prefers a discrete GPU over an integrated one (whose "memory" is
 /// shared system RAM, so it can't be compared), then the most memory.
-/// `LIVE_MEETING_GPU=<index>` overrides it.
+/// `STENO_GPU=<index>` overrides it.
 fn pick_gpu() -> Option<(i32, String)> {
-    if std::env::var("LIVE_MEETING_CPU").is_ok() {
+    if crate::store::env("CPU").is_some() {
         return None;
     }
     #[cfg(feature = "vulkan")]
@@ -241,7 +344,7 @@ fn pick_gpu() -> Option<(i32, String)> {
         for d in &devices {
             log::info!("Vulkan device {}: {} ({} MB)", d.id, d.name, d.vram.total / (1 << 20));
         }
-        let wanted: Option<i32> = std::env::var("LIVE_MEETING_GPU").ok().and_then(|s| s.parse().ok());
+        let wanted: Option<i32> = crate::store::env("GPU").and_then(|s| s.parse().ok());
         let d = match wanted {
             Some(id) => devices.iter().find(|d| d.id == id),
             None => devices.iter().filter(|d| !d.name.contains("llvmpipe"))
@@ -251,7 +354,7 @@ fn pick_gpu() -> Option<(i32, String)> {
     }
     #[cfg(all(feature = "cuda", not(feature = "vulkan")))]
     {
-        let id = std::env::var("LIVE_MEETING_GPU").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let id = crate::store::env("GPU").and_then(|s| s.parse().ok()).unwrap_or(0);
         return Some((id, "GPU (CUDA)".into()));
     }
     #[allow(unreachable_code)]
@@ -266,10 +369,15 @@ fn is_integrated(name: &str) -> bool {
     !discrete.iter().any(|d| n.contains(d)) && integrated.iter().any(|i| n.contains(i))
 }
 
+/// Whisper's prompt: the vocabulary, then what was said just before.
+pub fn prompt(vocabulary: &str, context: &str) -> String {
+    [vocabulary, context].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
+}
+
 /// Whisper prompt biasing recognition towards names and terms likely to come up.
 pub fn vocabulary_prompt(per_meeting: &str) -> String {
     let mut terms: Vec<String> = vec![];
-    let env = std::env::var("LIVE_MEETING_VOCAB").unwrap_or_default();
+    let env = crate::store::env("VOCAB").unwrap_or_default();
     for src in [per_meeting.to_string(), env, store::vocabulary_file_terms()] {
         for t in src.split([',', '\n']).map(str::trim).filter(|t| !t.is_empty()) {
             if !terms.iter().any(|x| x == t) {

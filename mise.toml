@@ -11,3 +11,8 @@ run = "cargo build --release"
 description = "Build the app with Vulkan GPU support (no sudo needed)"
 dir = "app"
 run = "scripts/build-gpu.sh"
+
+[tasks.test-audio]
+description = "Run the test recordings through the release build and score the speaker labels"
+dir = "app"
+run = "python3 -I scripts/eval-audio.py"

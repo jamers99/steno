@@ -121,8 +121,8 @@ setInterval(() => {
 
 (async () => {
   $("mcp").textContent = await invoke("mcp_url");
-  await listen("lm-state", (e) => render(e.payload));
-  await listen("lm-line", (e) => addLine(e.payload));
+  await listen("steno-state", (e) => render(e.payload));
+  await listen("steno-line", (e) => addLine(e.payload));
   render(await invoke("get_state"));
   for (const l of await invoke("get_lines")) addLine(l);
 })();

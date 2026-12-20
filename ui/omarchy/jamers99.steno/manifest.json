@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "id": "jamers99.steno",
+  "name": "Steno Live",
+  "version": "0.5.0",
+  "author": "jamers99",
+  "license": "MIT",
+  "description": "Steno Live meeting transcription in the bar: whether it's recording, the live transcript, and quick controls.",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Panel.qml" },
+  "barWidget": {
+    "displayName": "Steno Live",
+    "description": "Recording status and time in the bar; click for the live transcript, start/stop, mute, quick markers and speaker names.",
+    "category": "Status",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
