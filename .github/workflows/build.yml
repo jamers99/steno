@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+  workflow_call: # the release workflow builds with this when CI has no build of the tagged commit
 
 jobs:
   linux:
