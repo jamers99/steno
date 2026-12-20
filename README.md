@@ -15,29 +15,52 @@ Live meeting transcription for Claude, on your own computer. It listens to a mee
 
 ## Install (Linux)
 
-You need Rust, cmake (`mise install` sets up both) and PipeWire.
+You need PipeWire, systemd and a Vulkan driver (it comes with your normal graphics driver).
 
 ```bash
-mise run build-gpu        # or: cd app && cargo build --release   (CPU only)
-app/target/release/steno install
+mkdir -p ~/.local/lib/steno
+curl -fsSL https://github.com/jamers99/steno/releases/latest/download/steno-linux-x86_64.tar.gz | tar xz -C ~/.local/lib/steno
+~/.local/lib/steno/steno install
 ```
 
-`steno install` does four things:
+Keep that folder: the install points to it. `steno install` does four things:
 
-- links `~/.local/bin/steno` to the build;
+- links `~/.local/bin/steno` to it;
 - starts the `steno.service` systemd user service;
 - puts the widget on the Omarchy bar;
 - registers the MCP server with Claude Code.
 
-`steno uninstall` undoes all of that and keeps your meetings.
+To update, run the same commands again. `steno uninstall` undoes the install and keeps your meetings.
 
-The GPU build (Vulkan: NVIDIA, AMD or Intel) is much faster and more accurate. Building it needs `glslc` (on Arch, the `shaderc` package). The speech model downloads the first time a meeting starts: about 570 MB for the GPU build, 190 MB for the CPU build.
+The speech model downloads the first time a meeting starts (about 570 MB). The release uses the GPU (NVIDIA, AMD or Intel). Without one, set `STENO_CPU=1` (see [Settings](#settings)).
 
-To get the plugin:
+Then add the Claude Code plugin, so new transcript lines come with each message you send:
 
 ```bash
 claude plugin marketplace add jamers99/steno
 claude plugin install steno@jamers99
+```
+
+### Tell your agent to install it
+
+Paste this into Claude Code, or any agent that can run commands on your computer:
+
+```text
+Install Steno Live from https://github.com/jamers99/steno on this Linux computer.
+Follow the "Install (Linux)" section of its README: unpack the latest release into
+~/.local/lib/steno, run `~/.local/lib/steno/steno install`, then add the Claude Code
+plugin with `claude plugin marketplace add jamers99/steno` and
+`claude plugin install steno@jamers99`. Check it worked with `steno status`, and tell
+me if PipeWire, systemd or a Vulkan driver is missing.
+```
+
+### Build from source
+
+You need Rust, cmake (`mise install` sets up both) and `glslc` (on Arch, the `shaderc` package).
+
+```bash
+mise run build-gpu        # or: cd app && cargo build --release   (CPU only, smaller model)
+app/target/release/steno install
 ```
 
 ## Using it

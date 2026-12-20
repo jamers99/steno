@@ -47,7 +47,5 @@ jobs:
           name: ${{ env.ARTIFACT }}
           run-id: ${{ needs.find.outputs.run_id || github.run_id }}
           github-token: ${{ github.token }}
-      - run: |
-          tag="${{ github.event.release.tag_name }}"
-          mv "$ARTIFACT.tar.gz" "steno-$tag-linux-x86_64.tar.gz"
-          gh release upload "$tag" "steno-$tag-linux-x86_64.tar.gz" --clobber
+      # Same file name in every release, so .../releases/latest/download/<name> always works.
+      - run: gh release upload "${{ github.event.release.tag_name }}" "$ARTIFACT.tar.gz" --clobber
