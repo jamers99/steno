@@ -12,9 +12,9 @@ mise exec -- steno install
 claude plugin marketplace add jamers99/steno && claude plugin install steno@jamers99
 ```
 
-`steno install` starts the background service, puts the widget on the Omarchy bar and connects Claude Code. The plugin attaches what was just said to each message you send during a meeting.
+`steno install` starts the background service and connects Claude Code. On Omarchy, it also puts a widget on the bar. The plugin attaches what was just said to each message you send during a meeting.
 
-**Updates:** `mise up` installs new versions, and `omarchy update` runs it for you. The service switches to the new version on its own once no meeting is running.
+**Updates:** run `mise up` (or `omarchy update` if you're on Omarchy). The service switches to the new version on its own once no meeting is running.
 
 Or paste this into Claude Code:
 
@@ -26,7 +26,7 @@ then check it works with `steno status`.
 ## Use
 
 - **Claude Code:** `/steno:start` (or `/steno:start room STP board`), then ask questions as the meeting goes. `/steno:stop` ends it and offers a recap.
-- **Bar:** click the dot for the live transcript, controls, markers (action item, decision, important) and names. Middle-click mutes.
+- **Omarchy bar:** click the dot for the live transcript, controls, markers (action item, decision, important) and names. Middle-click mutes.
 - **CLI:** `steno help`.
 
 **Who's talking.** In a room, each voice gets a label: S1, S2… On a call (Teams, Zoom or Meet using the mic), your mic is **Me** and the call is **Remote**, split into Remote S1, Remote S2… when several people talk. Name a speaker ("S2 is Beth"), and save their voice to have them recognized next time.
