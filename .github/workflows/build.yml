@@ -18,6 +18,15 @@ on:
 jobs:
   linux:
     runs-on: ubuntu-24.04
+    # whisper.cpp builds ggml with -march=native by default, so the release ran only on CPUs
+    # like the runner's: v0.6.0 used AVX-512 and died with SIGILL on an i7-13700H.
+    # whisper-rs-sys passes GGML_* variables to CMake; build for any AVX2 x86-64 CPU instead.
+    env:
+      GGML_NATIVE: "OFF"
+      GGML_AVX: "ON"
+      GGML_AVX2: "ON"
+      GGML_FMA: "ON"
+      GGML_F16C: "ON"
     steps:
       - uses: actions/checkout@v7
 
@@ -29,6 +38,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app
+          # whisper-rs-sys doesn't rebuild when GGML_* changes: a new key drops the cached
+          # -march=native build. Change it again whenever the GGML_* settings above change.
+          key: ggml-avx2
 
       - name: Build (Vulkan GPU)
         working-directory: app
