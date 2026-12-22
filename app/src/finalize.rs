@@ -26,6 +26,8 @@ use crate::speech;
 use crate::store::{self, Line};
 
 const MAX_SEGMENT_SECS: f64 = 30.0;
+/// How often to start the pass again if it's cut short, in case it's what stops Steno.
+const MAX_TRIES: u64 = 3;
 const IN_FLIGHT: usize = 6;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -34,12 +36,22 @@ pub fn enabled() -> bool {
     store::env_on("FINAL_PASS")
 }
 
+/// Whether Steno stopped (or the computer did) before the pass finished.
+pub fn was_cut_short(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
+    meta.get("final").is_some_and(|f| f["status"] == "queued")
+}
+
 /// Starts the pass for a meeting in the background (one meeting at a time).
 pub fn queue(engine: &Arc<Engine>, id: &str) {
-    if !enabled() || archive::sources(id).is_empty() || store::lines_as_heard(id).is_empty() {
+    let meta = store::get_meta(id);
+    let tries = if was_cut_short(&meta) { meta["final"]["tries"].as_u64().unwrap_or(1) } else { 0 };
+    if !enabled() || archive::sources(id).is_empty() || store::lines_as_heard(id).is_empty() || tries >= MAX_TRIES {
+        if tries > 0 {
+            store::update_meta(id, json!({ "final": { "status": "failed", "error": "it was cut short" } }));
+        }
         return;
     }
-    store::update_meta(id, json!({ "final": { "status": "queued" } }));
+    store::update_meta(id, json!({ "final": { "status": "queued", "tries": tries + 1 } }));
     let (e, id) = (engine.clone(), id.to_string());
     std::thread::spawn(move || {
         let _one = ONE_AT_A_TIME.lock();
@@ -73,7 +85,7 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
     let vocab = speech::vocabulary_prompt(&store::meta_str(&meta, "vocabulary"));
     let live = store::read_lines(id);
     let sources: Vec<(String, String)> = archive::sources(id).into_iter()
-        .filter_map(|s| engine::label_in(&s, &meta).map(|l| (s, l)))
+        .filter_map(|s| engine::label_in(&s, &meta, &live).map(|l| (s, l)))
         .collect();
     // Each source is heard once for who's speaking (unless that's known) and once for the words.
     let total: f64 = sources.iter()

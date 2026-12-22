@@ -255,10 +255,12 @@ pub fn label_for(source: &str, mode: Mode, in_call: bool) -> Option<String> {
     }
 }
 
-/// The label for an archived source of a finished meeting.
-pub fn label_in(source: &str, meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+/// The label for an archived source of a finished meeting, given its live transcript. It was
+/// a call if any of it was: people hang up before they stop the recording.
+pub fn label_in(source: &str, meta: &serde_json::Map<String, serde_json::Value>, live: &[Line]) -> Option<String> {
     let mode = Mode::parse(&store::meta_str(meta, "mode")).unwrap_or(Mode::Auto);
-    label_for(source, mode, meta.get("in_call").and_then(|v| v.as_bool()).unwrap_or(false))
+    let in_call = meta.get("in_call").and_then(|v| v.as_bool()).unwrap_or(false);
+    label_for(source, mode, in_call || live.iter().any(|l| l.src == "remote"))
 }
 
 /// A transcript line spoken from `start` to `end` seconds into the meeting.
@@ -543,7 +545,11 @@ impl Engine {
     /// heard after their last line, then finishes them like a normal stop.
     pub fn recover(self: &Arc<Self>) {
         for id in store::list_meeting_ids() {
-            let status = store::meta_str(&store::get_meta(&id), "status");
+            let meta = store::get_meta(&id);
+            let status = store::meta_str(&meta, "status");
+            if status == "stopped" && finalize::was_cut_short(&meta) {
+                self.after_meeting(&id);
+            }
             if matches!(status.as_str(), "recording" | "recovering" | "interrupted") {
                 let (e, id) = (self.clone(), id.clone());
                 self.recovering.lock().push(id.clone());
@@ -576,7 +582,7 @@ impl Engine {
         let mut added = 0;
         let mut last_end = lines.last().and_then(|l| l.end).unwrap_or(0.0);
         for source in archive::sources(id) {
-            let Some(label) = label_in(&source, &meta) else { continue };
+            let Some(label) = label_in(&source, &meta, &lines) else { continue };
             // Where live transcription of this source got to.
             let done = lines.iter().filter(|l| l.src == label).filter_map(|l| l.end).fold(0.0, f64::max);
             last_end = last_end.max(archive::duration(id, &source));
@@ -982,4 +988,20 @@ fn is_echo(recent_remote: &[(f64, String)], offset: f64, text: &str) -> bool {
         let common = w.iter().filter(|x| r.contains(x)).count();
         2.0 * common as f64 / (w.len() + r.len()) as f64 > 0.75
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hanging_up_first_is_still_a_call() {
+        let meta = |mode: &str| json!({ "mode": mode, "in_call": false }).as_object().unwrap().clone();
+        let line = |src: &str| spoken(Local::now(), src, 0.0, 1.0, None, "Hi.".into());
+        let label = |source: &str, mode: &str, live: &[Line]| label_in(source, &meta(mode), live);
+        assert_eq!(label("mic", "auto", &[line("me"), line("remote")]).as_deref(), Some("me"));
+        assert_eq!(label("monitor", "auto", &[line("me"), line("remote")]).as_deref(), Some("remote"));
+        assert_eq!(label("mic", "auto", &[line("room")]).as_deref(), Some("room"));
+        assert_eq!(label("monitor", "auto", &[line("room")]), None);
+    }
 }

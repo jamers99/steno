@@ -240,11 +240,11 @@ fn join(voices: &mut Vec<Voice>, from: usize, to: usize) {
 /// Gives what was said by anyone heard too briefly to be sure of to whoever they sound most
 /// like, unless we know who they are (`known`).
 fn fold_brief(people: Vec<Voice>, known: &[usize]) -> Vec<Voice> {
-    let (mut sure, mut brief): (Vec<_>, Vec<_>) = people.into_iter().enumerate()
-        .partition(|(i, p)| p.secs() >= MIN_PERSON_SECS || known.contains(i));
-    if sure.is_empty() {
-        sure.append(&mut brief); // a short meeting
-    }
+    // In a short meeting, nobody says much.
+    let longest = people.iter().map(Voice::secs).fold(0.0, f64::max);
+    let enough = MIN_PERSON_SECS.min(longest / 3.0);
+    let (mut sure, brief): (Vec<_>, Vec<_>) = people.into_iter().enumerate()
+        .partition(|(i, p)| p.secs() >= enough || known.contains(i));
     for (_, b) in brief {
         let alike = |p: &Voice| speakers::dot(&p.print, &b.print);
         if let Some((_, closest)) = sure.iter_mut().max_by(|x, y| alike(&x.1).total_cmp(&alike(&y.1))) {
@@ -349,10 +349,10 @@ mod tests {
         };
         assert_eq!(starts(combine(fragments(), 0.7)), [vec![0, 600], vec![40, 700], vec![640]]);
         assert_eq!(starts(fold_brief(combine(fragments(), 0.7), &[])), [vec![0, 600], vec![40, 640, 700]]);
-        // Unless we know who the brief one is, or everyone was brief.
+        // Unless we know who the brief one is. In a short meeting, less is enough.
         assert_eq!(starts(fold_brief(combine(fragments(), 0.7), &[2])), [vec![0, 600], vec![40, 700], vec![640]]);
-        let short = vec![voice(&[(0.0, 15.0)], &[1.0, 0.0]), voice(&[(15.0, 30.0)], &[0.0, 1.0])];
-        assert_eq!(starts(fold_brief(short, &[])), [vec![0], vec![15]]);
+        let short = vec![voice(&[(0.0, 15.0)], &[1.0, 0.0]), voice(&[(15.0, 28.0)], &[0.0, 1.0]), voice(&[(28.0, 30.0)], &[0.5, 1.0])];
+        assert_eq!(starts(fold_brief(short, &[])), [vec![0], vec![15, 28]]);
         assert!(fold_brief(vec![], &[]).is_empty());
     }
 
