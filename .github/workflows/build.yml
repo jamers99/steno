@@ -1,3 +1,5 @@
+# Pushes to main are built and tested on Linux. The packages (and the whole Windows build)
+# are only made for a release, or when this workflow is started by hand.
 name: Build
 
 on:
@@ -64,15 +66,18 @@ jobs:
         run: node ui/omarchy/jamers99.steno/tests/model.test.mjs
 
       - name: Package
+        if: github.event_name != 'push'
         working-directory: app/target/release
         run: tar czf "$GITHUB_WORKSPACE/steno-linux-x86_64.tar.gz" steno *.so
 
       - uses: actions/upload-artifact@v7
+        if: github.event_name != 'push'
         with:
           name: steno-linux-x86_64
           path: steno-linux-x86_64.tar.gz
 
   windows:
+    if: github.event_name != 'push'
     runs-on: windows-2025
     defaults:
       run:
@@ -101,18 +106,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app -> D:/t
-          key: ggml-avx2-vulkan-${{ env.VULKAN_SDK_VERSION }}
-          cache-on-failure: true
+      # For the installer and the .exe's file properties; the code gets it from app/build.rs.
+      - name: Get the version
+        run: |
+          version=${STENO_VERSION:-$(git describe --tags --match 'v[0-9]*')}
+          echo "TAURI_VERSION={\"version\":\"${version#v}\"}" >> "$GITHUB_ENV"
 
       - name: Build (Vulkan GPU, window and tray app)
         working-directory: app
-        run: |
-          rm -rf "$CARGO_TARGET_DIR/sherpa-onnx-prebuilt"
-          cargo clean --release -p sherpa-onnx-sys
-          npx --yes "$TAURI_CLI" build --no-bundle --features gui,vulkan
+        run: npx --yes "$TAURI_CLI" build --no-bundle --features gui,vulkan --config "$TAURI_VERSION"
 
       - name: Unit tests
         working-directory: app
@@ -121,9 +123,8 @@ jobs:
       - name: Package
         working-directory: app
         run: |
-          version=${STENO_VERSION:-$(git describe --tags --match 'v[0-9]*')}
-          npx --yes "$TAURI_CLI" bundle --bundles nsis --features gui,vulkan \
-            --config "{\"version\":\"${version#v}\",\"bundle\":{\"resources\":{\"$CARGO_TARGET_DIR/release/*.dll\":\"\"}}}"
+          npx --yes "$TAURI_CLI" bundle --bundles nsis --features gui,vulkan --config "$TAURI_VERSION" \
+            --config "{\"bundle\":{\"resources\":{\"$CARGO_TARGET_DIR/release/*.dll\":\"\"}}}"
           cp "$CARGO_TARGET_DIR"/release/bundle/nsis/*-setup.exe "$GITHUB_WORKSPACE/steno-windows-x86_64-setup.exe"
 
       - uses: actions/upload-artifact@v7

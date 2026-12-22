@@ -1,6 +1,5 @@
 # When a release is published on GitHub, build the tagged commit and attach the Linux and
-# Windows packages. It's built again rather than reusing CI's build, because the tag is
-# where the version comes from.
+# Windows packages. They're only made here, because the version comes from the tag.
 name: Release
 
 on:
