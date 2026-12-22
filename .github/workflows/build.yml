@@ -78,6 +78,8 @@ jobs:
       run:
         shell: bash
     env:
+      # whisper.cpp's build nests folders so deep that app/target/ hits Windows' path limit.
+      CARGO_TARGET_DIR: D:/t
       VULKAN_SDK_VERSION: 1.4.370.0
       # Link the C++ runtime in, so the app runs without the Visual C++ Redistributable.
       RUSTFLAGS: -C target-feature=+crt-static
@@ -99,13 +101,14 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: app
+          workspaces: app -> D:/t
           key: ggml-avx2
+          cache-on-failure: true
 
       - name: Build (Vulkan GPU, window and tray app)
         working-directory: app
         run: |
-          rm -rf target/sherpa-onnx-prebuilt
+          rm -rf "$CARGO_TARGET_DIR/sherpa-onnx-prebuilt"
           cargo clean --release -p sherpa-onnx-sys
           npx --yes "$TAURI_CLI" build --no-bundle --features gui,vulkan
 
@@ -118,8 +121,8 @@ jobs:
         run: |
           version=${STENO_VERSION:-$(git describe --tags --match 'v[0-9]*')}
           npx --yes "$TAURI_CLI" bundle --bundles nsis --features gui,vulkan \
-            --config "{\"version\":\"${version#v}\",\"bundle\":{\"resources\":{\"target/release/*.dll\":\"\"}}}"
-          cp target/release/bundle/nsis/*-setup.exe "$GITHUB_WORKSPACE/steno-windows-x86_64-setup.exe"
+            --config "{\"version\":\"${version#v}\",\"bundle\":{\"resources\":{\"$CARGO_TARGET_DIR/release/*.dll\":\"\"}}}"
+          cp "$CARGO_TARGET_DIR"/release/bundle/nsis/*-setup.exe "$GITHUB_WORKSPACE/steno-windows-x86_64-setup.exe"
 
       - uses: actions/upload-artifact@v7
         with:
