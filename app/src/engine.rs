@@ -14,7 +14,6 @@
 //! - `call`: always mic ("me") + speaker audio ("remote")
 //! - `room`: mic only ("room")
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -29,8 +28,9 @@ use serde_json::json;
 
 use crate::archive::{self, AudioWriter};
 use crate::audio::{self, Kind, RATE};
+use crate::diarize::{self, Diarizer, Span};
 use crate::finalize;
-use crate::speakers::{self, Embedder, Tracker};
+use crate::speakers::{self, Tracker};
 use crate::speech::{self, FRAME, FRAME_SEC, Segmenter, Transcriber};
 use crate::store::{self, Line};
 
@@ -96,6 +96,8 @@ pub struct Snapshot {
     pub mode: Option<Mode>,
     pub in_call: bool,
     pub call_app: Option<String>,
+    /// The mic being recorded.
+    pub mic: Option<String>,
     pub started_by: Option<String>,
     pub started_at: Option<String>,
     pub elapsed_secs: u64,
@@ -149,10 +151,10 @@ struct Meeting {
     muted: bool,
     in_call: bool,
     call_app: Option<String>,
+    mic: Option<String>,
     stats: Stats,
     lines: usize,
     error: Option<String>,
-    last_text: HashMap<String, String>,
     recent_remote: Vec<(f64, String)>,
     tracker: Tracker,
     stop: Arc<AtomicBool>,
@@ -185,24 +187,24 @@ struct Job {
 #[derive(Default)]
 pub struct Models {
     pub transcriber: Option<Transcriber>,
-    embedder: Option<Embedder>,
-    embedder_failed: bool,
+    diarizer: Option<Diarizer>,
+    diarizer_failed: bool,
     last_used: Option<Instant>,
 }
 
 impl Models {
-    /// The speaker model, loaded the first time it's needed (None if it can't be).
-    pub fn embedder(&mut self) -> Option<&Embedder> {
-        if self.embedder.is_none() && !self.embedder_failed && speakers::enabled() {
-            match Embedder::load() {
-                Ok(e) => self.embedder = Some(e),
+    /// The speaker models, loaded the first time they're needed (None if they can't be).
+    fn diarizer(&mut self) -> Option<&Diarizer> {
+        if self.diarizer.is_none() && !self.diarizer_failed && speakers::enabled() {
+            match Diarizer::load() {
+                Ok(d) => self.diarizer = Some(d),
                 Err(e) => {
                     log::warn!("speaker identification unavailable: {e:#}");
-                    self.embedder_failed = true;
+                    self.diarizer_failed = true;
                 }
             }
         }
-        self.embedder.as_ref()
+        self.diarizer.as_ref()
     }
 }
 
@@ -253,21 +255,17 @@ pub fn label_for(source: &str, mode: Mode, in_call: bool) -> Option<String> {
     }
 }
 
-/// The label for an archived source of a finished meeting.
-pub fn label_in(source: &str, meta: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+/// The label for an archived source of a finished meeting, given its live transcript. It was
+/// a call if any of it was: people hang up before they stop the recording.
+pub fn label_in(source: &str, meta: &serde_json::Map<String, serde_json::Value>, live: &[Line]) -> Option<String> {
     let mode = Mode::parse(&store::meta_str(meta, "mode")).unwrap_or(Mode::Auto);
-    label_for(source, mode, meta.get("in_call").and_then(|v| v.as_bool()).unwrap_or(false))
+    let in_call = meta.get("in_call").and_then(|v| v.as_bool()).unwrap_or(false);
+    label_for(source, mode, in_call || live.iter().any(|l| l.src == "remote"))
 }
 
 /// A transcript line spoken from `start` to `end` seconds into the meeting.
 pub fn spoken(started: DateTime<Local>, src: &str, start: f64, end: f64, speaker: Option<String>, text: String) -> Line {
     Line { offset: round1(start), end: Some(round1(end)), clock: clock_at(started, start), src: src.into(), speaker, text }
-}
-
-/// The last `n` characters of `s`.
-pub fn tail(s: &str, n: usize) -> String {
-    let skip = s.chars().count().saturating_sub(n);
-    s.chars().skip(skip).collect()
 }
 
 impl Engine {
@@ -333,6 +331,7 @@ impl Engine {
                 s.mode = Some(m.mode);
                 s.in_call = m.in_call;
                 s.call_app = m.call_app.clone();
+                s.mic = m.mic.clone();
                 s.started_by = Some(m.started_by.clone());
                 s.started_at = Some(m.started.to_rfc3339());
                 s.elapsed_secs = m.elapsed() as u64;
@@ -358,7 +357,7 @@ impl Engine {
     fn save_meta(&self, m: &Meeting, extra: serde_json::Value) {
         let model = self.model.lock();
         store::update_meta(&m.id, json!({
-            "mode": m.mode, "in_call": m.in_call, "call_app": m.call_app, "muted": m.muted,
+            "mode": m.mode, "in_call": m.in_call, "call_app": m.call_app, "mic": m.mic, "muted": m.muted,
             "error": m.error, "device": model.device, "model": model.name,
             "heard": m.stats.heard, "transcribed": m.stats.transcribed, "failed": m.stats.failed,
         }));
@@ -418,29 +417,27 @@ impl Engine {
                 muted: false,
                 in_call: mode == Mode::Call,
                 call_app: None,
+                mic: None,
                 stats: Stats::default(),
-                lines: store::read_lines(&id).len(),
+                lines: store::lines_as_heard(&id).len(),
                 error: None,
-                last_text: HashMap::new(),
                 recent_remote: vec![],
                 tracker: Tracker::load(&id),
                 stop: Arc::new(AtomicBool::new(false)),
             };
             if test_inputs.is_empty() {
-                if mode == Mode::Auto {
-                    poll_call(&mut m);
-                }
+                update_devices(&mut m, audio::mic_users(), audio::mic_name());
                 m.sources = self.open_sources(&m);
             } else {
                 for (label, path) in test_inputs {
                     m.sources.push(self.spawn_source(Input::File(label.clone(), path.clone()), m.elapsed(), &m.id));
                 }
             }
-            if mode == Mode::Auto && test_inputs.is_empty() {
+            if test_inputs.is_empty() {
                 let e = self.clone();
                 let stop = m.stop.clone();
                 let mid = m.id.clone();
-                std::thread::spawn(move || e.call_detector(mid, stop));
+                std::thread::spawn(move || e.watch_devices(mid, stop));
             }
             self.save_meta(&m, serde_json::Value::Null);
             *slot = Some(m);
@@ -523,7 +520,7 @@ impl Engine {
         let stopped = Local::now();
         self.save_meta(&m, json!({ "status": "stopped", "stopped_at": stopped.to_rfc3339() }));
         m.tracker.save(&m.id);
-        let lines = store::read_lines(&m.id).len();
+        let lines = store::lines_as_heard(&m.id).len();
         let minutes = (stopped - m.started).num_minutes().max(0) as u64;
         self.emit(Event::Stopped { id: m.id.clone(), lines });
         self.emit(Event::State);
@@ -548,7 +545,11 @@ impl Engine {
     /// heard after their last line, then finishes them like a normal stop.
     pub fn recover(self: &Arc<Self>) {
         for id in store::list_meeting_ids() {
-            let status = store::meta_str(&store::get_meta(&id), "status");
+            let meta = store::get_meta(&id);
+            let status = store::meta_str(&meta, "status");
+            if status == "stopped" && finalize::was_cut_short(&meta) {
+                self.after_meeting(&id);
+            }
             if matches!(status.as_str(), "recording" | "recovering" | "interrupted") {
                 let (e, id) = (self.clone(), id.clone());
                 self.recovering.lock().push(id.clone());
@@ -575,13 +576,13 @@ impl Engine {
         let meta = store::get_meta(id);
         let started = started_at(&meta);
         store::update_meta(id, json!({ "status": "recovering", "interrupted": true }));
-        let lines = store::read_lines(id);
+        let lines = store::lines_as_heard(id);
         let tracker = Arc::new(Mutex::new(Tracker::load(id)));
         let prompt = speech::vocabulary_prompt(&store::meta_str(&meta, "vocabulary"));
         let mut added = 0;
         let mut last_end = lines.last().and_then(|l| l.end).unwrap_or(0.0);
         for source in archive::sources(id) {
-            let Some(label) = label_in(&source, &meta) else { continue };
+            let Some(label) = label_in(&source, &meta, &lines) else { continue };
             // Where live transcription of this source got to.
             let done = lines.iter().filter(|l| l.src == label).filter_map(|l| l.end).fold(0.0, f64::max);
             last_end = last_end.max(archive::duration(id, &source));
@@ -711,7 +712,8 @@ impl Engine {
 
     // --- call detection
 
-    fn call_detector(&self, meeting: String, stop: Arc<AtomicBool>) {
+    /// Keeps up with calls starting and ending, and with the mic being changed.
+    fn watch_devices(&self, meeting: String, stop: Arc<AtomicBool>) {
         loop {
             for _ in 0..(CALL_POLL.as_millis() / 100) {
                 if stop.load(Ordering::SeqCst) {
@@ -719,10 +721,11 @@ impl Engine {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            let (apps, mic) = (audio::mic_users(), audio::mic_name());
             let changed = {
                 let mut slot = self.meeting.lock();
                 let Some(m) = slot.as_mut().filter(|m| m.id == meeting) else { return };
-                let changed = poll_call(m);
+                let changed = update_devices(m, apps, mic);
                 if changed {
                     self.save_meta(m, serde_json::Value::Null);
                 }
@@ -808,6 +811,7 @@ impl Engine {
             match msg {
                 Some(Ok(Msg::Warm)) => {
                     failed_at = None;
+                    models.diarizer_failed = false;
                     self.ensure_transcriber(&mut models);
                 }
                 Some(Ok(Msg::Job(job))) => {
@@ -827,10 +831,10 @@ impl Engine {
                 None => {
                     let busy = self.meeting.lock().is_some() || !tasks.is_empty() || self.finalizing.lock().is_some();
                     let stale = models.last_used.is_none_or(|t| t.elapsed() >= idle);
-                    if (models.transcriber.is_some() || models.embedder.is_some()) && !busy && stale {
+                    if (models.transcriber.is_some() || models.diarizer.is_some()) && !busy && stale {
                         log::info!("unloading models after {:.0} idle minutes", idle.as_secs_f64() / 60.0);
                         models.transcriber = None;
-                        models.embedder = None;
+                        models.diarizer = None;
                         self.set_model(|s| {
                             s.status = "unloaded".into();
                             s.progress = None;
@@ -849,7 +853,7 @@ impl Engine {
         self.ensure_transcriber(models);
         let t = models.transcriber.as_mut()
             .ok_or_else(|| anyhow::anyhow!(self.model.lock().error.clone().unwrap_or_else(|| "no speech model".into())))?;
-        let pieces = t.transcribe_pieces(audio, prompt, true, tracker.is_some())?;
+        let pieces = t.transcribe_pieces(audio, prompt)?;
         if pieces.is_empty() {
             return Ok(vec![]);
         }
@@ -857,14 +861,18 @@ impl Engine {
         let Some(tr) = tracker else {
             return Ok(vec![spoken(started, label, offset, offset + end, None, speech::join(&pieces))]);
         };
-        let turns = match models.embedder() {
-            Some(e) => speakers::turns(e, audio),
-            None => vec![speakers::Turn { start: 0.0, end, embedding: None }],
-        };
-        let who: Vec<String> = turns.iter()
-            .map(|t| tr.assign(label, t.embedding.as_deref(), offset + t.start, offset + t.end))
+        let voices = models.diarizer().map(|d| d.voices(audio)).unwrap_or_default();
+        let mut spans: Vec<Span> = tr.assign_all(label, &voices, offset).iter().zip(&voices)
+            .flat_map(|(who, v)| v.turns.iter().map(|&(start, end)| Span { start, end, who: who.clone() }))
             .collect();
-        Ok(speakers::split_words(&turns, &who, &pieces).into_iter()
+        if spans.is_empty() {
+            spans.push(Span { start: 0.0, end, who: tr.assign(label, None, end, offset, offset + end) });
+        }
+        let mut lines = diarize::split_words(&spans, &pieces);
+        // The lines cover the whole utterance (recovery starts after the last one).
+        if let Some(l) = lines.first_mut() { l.0 = 0.0; }
+        if let Some(l) = lines.last_mut() { l.1 = end; }
+        Ok(lines.into_iter()
             .map(|(start, stop, speaker, text)| spoken(started, label, offset + start, offset + stop, Some(speaker), text))
             .collect())
     }
@@ -878,8 +886,7 @@ impl Engine {
             match slot.as_mut().filter(|m| m.id == job.meeting) {
                 Some(m) => {
                     m.stats.heard += 1;
-                    let prompt = speech::prompt(&m.prompt, m.last_text.get(&job.label).map_or("", |s| s.as_str()));
-                    (prompt, speaker_id.then(|| m.tracker.clone()))
+                    (m.prompt.clone(), speaker_id.then(|| m.tracker.clone()))
                 }
                 None => (String::new(), None),
             }
@@ -923,7 +930,6 @@ impl Engine {
                 lines.clear();
             }
             if !lines.is_empty() {
-                m.last_text.insert(job.label.clone(), tail(&text, 200));
                 if let Some(t) = tracker.take() {
                     m.tracker = t;
                     m.tracker.save(&m.id);
@@ -950,14 +956,18 @@ fn stop_sources(sources: Vec<SourceHandle>) {
     }
 }
 
-/// Updates the meeting's call state; true if it changed.
-fn poll_call(m: &mut Meeting) -> bool {
-    let apps = audio::mic_users();
-    let in_call = apps.as_ref().map(|a| !a.is_empty()).unwrap_or(true); // can't tell: behave like a call
-    let app = apps.and_then(|a| a.into_iter().next());
-    let changed = (in_call, &app) != (m.in_call, &m.call_app);
-    m.in_call = in_call;
-    m.call_app = app;
+/// Updates the mic being recorded and, in `auto` mode, whether this is a call (`apps`: what
+/// else is using the mic). True if either changed.
+fn update_devices(m: &mut Meeting, apps: Option<Vec<String>>, mic: Option<String>) -> bool {
+    let mut changed = mic != m.mic;
+    m.mic = mic;
+    if m.mode == Mode::Auto {
+        let in_call = apps.as_ref().map(|a| !a.is_empty()).unwrap_or(true); // can't tell: behave like a call
+        let app = apps.and_then(|a| a.into_iter().next());
+        changed |= (in_call, &app) != (m.in_call, &m.call_app);
+        m.in_call = in_call;
+        m.call_app = app;
+    }
     changed
 }
 
@@ -978,4 +988,20 @@ fn is_echo(recent_remote: &[(f64, String)], offset: f64, text: &str) -> bool {
         let common = w.iter().filter(|x| r.contains(x)).count();
         2.0 * common as f64 / (w.len() + r.len()) as f64 > 0.75
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hanging_up_first_is_still_a_call() {
+        let meta = |mode: &str| json!({ "mode": mode, "in_call": false }).as_object().unwrap().clone();
+        let line = |src: &str| spoken(Local::now(), src, 0.0, 1.0, None, "Hi.".into());
+        let label = |source: &str, mode: &str, live: &[Line]| label_in(source, &meta(mode), live);
+        assert_eq!(label("mic", "auto", &[line("me"), line("remote")]).as_deref(), Some("me"));
+        assert_eq!(label("monitor", "auto", &[line("me"), line("remote")]).as_deref(), Some("remote"));
+        assert_eq!(label("mic", "auto", &[line("room")]).as_deref(), Some("room"));
+        assert_eq!(label("monitor", "auto", &[line("room")]), None);
+    }
 }

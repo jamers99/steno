@@ -135,7 +135,7 @@ pub fn all() -> &'static [Op] {
             "Create or update a recurring meeting (series): names and terms that come up, and the \
              people who usually attend. start_meeting with series uses them."),
         op!("lines", None, None, LinesArgs, lines,
-            "Transcript lines from index `since` on, as data (for UIs)."),
+            "The live transcript's lines, as data (for UIs)."),
     ])
 }
 
@@ -277,9 +277,9 @@ pub struct LinesArgs {
     /// Id of a meeting; empty means the active or most recent one.
     #[serde(default)]
     pub meeting: Option<String>,
-    /// Index of the first line wanted (0 = from the start).
+    /// Only this many of the latest lines (all of them if not given).
     #[serde(default)]
-    pub since: Option<usize>,
+    pub last: Option<usize>,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -345,6 +345,9 @@ pub fn status_line(s: &Snapshot) -> String {
         s.title.clone().unwrap_or(id.clone()), s.lines, s.meeting_dir.clone().unwrap_or_default(),
         s.stats.heard, s.stats.failed
     );
+    if let Some(mic) = &s.mic {
+        out += &format!(" Mic: {mic}.");
+    }
     if let (Some(m), Some(d)) = (&s.model, &s.device) {
         out += &format!(" Model {m} on {d}.");
     }
@@ -466,6 +469,10 @@ pub fn new_lines(engine: &Engine, reader: &str, max_chars: usize) -> Option<Stri
     Some(text)
 }
 
+/// Said with a transcript that has speaker labels, to whoever reads it.
+const SPEAKERS_ARE_GUESSES: &str = "Speaker labels are guesses from people's voices: one person can have two, two \
+people can share one, and short replies can land on the wrong one. Go by the words for who said or owns something.";
+
 fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Output> {
     let id = pick_meeting(engine, a.meeting)?;
     let (lines, improved) = if a.live == Some(true) { (store::read_lines(&id), false) } else { store::best_lines(&id) };
@@ -485,7 +492,8 @@ fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Outpu
     if page.shown == 0 {
         return Ok(Output::text(format!("No lines in that part of '{}' ({} lines in all).", title_of(&id), page.total)));
     }
-    let mut text = format!("Meeting '{}' ({id}), {kind}. Lines {}–{} of {}{}:\n{}",
+    let guesses = if lines.iter().any(|l| l.speaker.is_some()) { format!(" {SPEAKERS_ARE_GUESSES}") } else { String::new() };
+    let mut text = format!("Meeting '{}' ({id}), {kind}.{guesses} Lines {}–{} of {}{}:\n{}",
                            title_of(&id), page.first + 1, page.first + page.shown, page.total,
                            if q.last_minutes.is_some() || q.from_minute.is_some() || q.to_minute.is_some() {
                                " in that window" } else { "" },
@@ -524,7 +532,7 @@ fn list_meetings(_: &Arc<Engine>, a: ListArgs, _: Caller) -> Result<Output> {
     let text = ids.iter().map(|id| {
         let meta = store::get_meta(id);
         let s = |k: &str| store::meta_str(&meta, k);
-        let lines = store::read_lines(id).len();
+        let lines = store::lines_as_heard(id).len();
         let mut flags = vec![s("mode"), s("status")];
         if meta.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
             flags.push("interrupted".into());
@@ -566,9 +574,11 @@ fn list_speakers(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Outpu
         data.push(json!({ "speaker": key, "name": name, "lines": n, "words": words, "sample": sample,
                           "has_voiceprint": tracker.centroid(key).is_some() }));
     }
-    if lines.iter().all(|l| l.speaker.is_none()) {
-        text += "(No voice identification for this meeting.)\n";
-    }
+    text += &if lines.iter().all(|l| l.speaker.is_none()) {
+        "(No voice identification for this meeting.)\n".to_string()
+    } else {
+        format!("{SPEAKERS_ARE_GUESSES}\n")
+    };
     let saved: Vec<String> = voices.iter().map(|v| v.name.clone()).collect();
     text += &if saved.is_empty() { "No saved voices yet.".to_string() } else { format!("Saved voices: {}.", saved.join(", ")) };
     Ok(Output::with(text, json!({ "meeting": id, "speakers": data, "voices": saved })))
@@ -577,7 +587,7 @@ fn list_speakers(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Outpu
 fn name_speaker(engine: &Arc<Engine>, a: NameArgs, _: Caller) -> Result<Output> {
     let id = pick_meeting(engine, a.meeting)?;
     let speaker = a.speaker.trim();
-    let known = store::best_lines(&id).0.iter().chain(store::read_lines(&id).iter())
+    let known = store::best_lines(&id).0.iter().chain(store::lines_as_heard(&id).iter())
         .any(|l| l.speaker.as_deref() == Some(speaker));
     anyhow::ensure!(known, "'{speaker}' isn't a speaker in '{}' (see list_speakers).", title_of(&id));
     let name = a.name.trim();
@@ -681,18 +691,18 @@ fn save_series(_: &Arc<Engine>, a: SeriesArgs, _: Caller) -> Result<Output> {
 fn lines(engine: &Arc<Engine>, a: LinesArgs, _: Caller) -> Result<Output> {
     let id = match pick_meeting(engine, a.meeting) {
         Ok(id) => id,
-        Err(_) => return Ok(Output::with("", json!({ "meeting": null, "total": 0, "lines": [] }))),
+        Err(_) => return Ok(Output::with("", json!({ "meeting": null, "lines": [] }))),
     };
     let names = store::speaker_names(&id);
     let all = store::read_lines(&id);
-    let since = a.since.unwrap_or(0).min(all.len());
-    let rows: Vec<Value> = all[since..].iter().map(|l| json!({
+    let shown = &all[all.len().saturating_sub(a.last.unwrap_or(all.len()))..];
+    let rows: Vec<Value> = shown.iter().map(|l| json!({
         "offset": l.offset, "clock": l.clock, "src": l.src, "speaker": l.speaker,
         "who": if l.is_mark() { "★".into() } else { store::speaker_of(l, &names) },
         "text": if l.is_mark() { store::mark_label(&l.text) } else { l.text.clone() },
         "mark": l.is_mark(),
     })).collect();
-    let text = store::format_lines(&all[since..], &names);
-    Ok(Output::with(text, json!({ "meeting": id, "title": store::meta_str(&store::get_meta(&id), "title"), "total": all.len(), "since": since,
+    let text = store::format_lines(shown, &names);
+    Ok(Output::with(text, json!({ "meeting": id, "title": store::meta_str(&store::get_meta(&id), "title"),
                                   "lines": rows, "names": names, "tags": MARK_TAGS })))
 }

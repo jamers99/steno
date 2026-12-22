@@ -29,7 +29,8 @@ Start listening, then act as a quiet assistant who has heard everything said so 
    exist) and try again. If the tools are missing entirely, ask the user to run `/mcp` and
    reconnect `steno`. Don't try to record any other way.
 6. Reply in one or two short lines: that it's listening (and whether it detected a call),
-   and that they can just type questions. The red dot in their bar shows it's recording;
+   which mic it's using (the status says; the wrong one is the usual cause of a bad
+   transcript), and that they can just type questions. The red dot in their bar shows it's recording;
    they can mute or stop there. If the speech model is downloading or loading, mention it'll
    take a moment and audio is kept meanwhile. If a meeting is already being recorded, this
    chat now follows it: say so rather than treating it as an error. Add one brief reminder
@@ -55,8 +56,10 @@ message until the meeting stops:
   Resolve "he/she/they/that/it" from the transcript.
 - Speakers: **Me** is the user and **Remote** the other side of a call. In the room, voices
   are told apart and labelled **S1**, **S2**... (or a name, for people whose voice was
-  saved); **?** means too short to tell. Labels can be wrong when people talk over each
-  other, so lean on context too.
+  saved); **?** means too short to tell. These labels are guesses made on the spot: one
+  person can get two, two people can share one, and a short reply can land on whoever spoke
+  before it. Go by the words ("Beth, can you..." and the answer), and don't tell the user
+  that someone said or agreed to something on the strength of a label alone.
 - When context makes it clear who a label is ("Thanks, Beth" right after S2 spoke), you may
   name them with `name_speaker` so later lines read better. Only save their voice
   (`remember: true`) after asking the user, and say it stays on their computer.

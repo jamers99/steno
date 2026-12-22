@@ -47,6 +47,18 @@ pub fn mic_users() -> Option<Vec<String>> {
     }
 }
 
+/// The mic being recorded, as the system names it, or None if we can't tell.
+pub fn mic_name() -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows_audio::mic_name()
+    }
+    #[cfg(not(windows))]
+    {
+        linux::mic_name()
+    }
+}
+
 // ---------------------------------------------------------------- Linux
 
 #[cfg(not(windows))]
@@ -142,9 +154,20 @@ mod linux {
         }
     }
 
+    fn pactl(args: &[&str]) -> Option<String> {
+        let out = Command::new("pactl").args(args).output().ok()?;
+        Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    }
+
+    pub fn mic_name() -> Option<String> {
+        let source = crate::store::env("MIC").or_else(|| pactl(&["get-default-source"]))?;
+        let list: serde_json::Value = serde_json::from_str(&pactl(&["-f", "json", "list", "sources"])?).ok()?;
+        let found = list.as_array()?.iter().find(|s| s["name"] == source.as_str())?;
+        Some(found["description"].as_str().unwrap_or(&source).to_string())
+    }
+
     pub fn mic_users() -> Option<Vec<String>> {
-        let out = Command::new("pactl").args(["list", "source-outputs"]).output().ok()?;
-        let text = String::from_utf8_lossy(&out.stdout);
+        let text = pactl(&["list", "source-outputs"])?;
         let prop = regex::Regex::new(r#"(?m)^\s*([\w.]+) = "(.*)"$"#).unwrap();
         let monitor = regex::Regex::new(r"(?m)^\s*Source: .*\.monitor$").unwrap();
         let mut apps = vec![];
@@ -293,6 +316,13 @@ mod windows_audio {
             self.pending.drain(..out.len());
             Ok(true)
         }
+    }
+
+    pub fn mic_name() -> Option<String> {
+        crate::store::env("MIC").or_else(|| {
+            let device = cpal::default_host().default_input_device()?;
+            device.description().ok().map(|d| d.name().to_string())
+        })
     }
 
     /// Apps Windows reports as using the mic right now (what drives its mic tray icon).

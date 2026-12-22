@@ -66,8 +66,13 @@ impl Line {
 pub fn data_dir() -> PathBuf {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let root = env("HOME").map(PathBuf::from)
-            .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR));
+        let root = if cfg!(test) {
+            // Tests never touch real meetings.
+            std::env::temp_dir().join(format!("steno-test-{}", std::process::id()))
+        } else {
+            env("HOME").map(PathBuf::from)
+                .unwrap_or_else(|| dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR))
+        };
         let _ = fs::create_dir_all(root.join("meetings"));
         root
     })
@@ -189,8 +194,20 @@ fn read_jsonl(path: &Path) -> Vec<Line> {
     out
 }
 
-/// The live transcript, as it was written during the meeting.
+/// The live transcript, with labels that turned out to be the same person shown as one.
 pub fn read_lines(id: &str) -> Vec<Line> {
+    let mut lines = lines_as_heard(id);
+    let shown = crate::speakers::shown_as(id);
+    for who in lines.iter_mut().filter_map(|l| l.speaker.as_mut()) {
+        if let Some(s) = shown.get(who) {
+            *who = s.clone();
+        }
+    }
+    lines
+}
+
+/// The live transcript, as it was written during the meeting.
+pub fn lines_as_heard(id: &str) -> Vec<Line> {
     read_jsonl(&meeting_dir(id).join("transcript.jsonl"))
 }
 

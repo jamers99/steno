@@ -36,7 +36,6 @@ BarWidget {
 
   // What the card shows: the current (or last) meeting's lines and speakers.
   property var lines: []
-  property int linesTotal: 0
   property string shownMeeting: ""
   property string shownTitle: ""
   property var speakerList: []
@@ -101,13 +100,9 @@ BarWidget {
       onStreamFinished: {
         var d = Model.parseReply(text)
         if (d !== null) {
-          var meeting = String(d.meeting || "")
-          var fresh = Model.lines(d, 200)
-          if (meeting !== root.shownMeeting || Number(d.since) === 0) root.lines = fresh
-          else root.lines = root.lines.concat(fresh).slice(-200)
-          root.shownMeeting = meeting
+          root.lines = Model.lines(d, 200)
+          root.shownMeeting = String(d.meeting || "")
           root.shownTitle = Model.clip(d.title || "", 80)
-          root.linesTotal = Number(d.total) || 0
         }
         if (linesProc.again) { linesProc.again = false; root.refreshLines() }
       }
@@ -127,11 +122,8 @@ BarWidget {
   function refreshLines() {
     if (svc === null) return
     if (linesProc.running) { linesProc.again = true; return }
-    var meeting = svc.meeting_id ? String(svc.meeting_id) : ""
-    var since = (meeting !== "" && meeting === shownMeeting) ? linesTotal : 0
-    // A meeting just opened: only its recent part is needed.
-    if (since === 0 && svc.lines > 200) since = svc.lines - 200
-    linesProc.command = [cli, "lines", "since=" + since, "--json"]
+    // All that's shown, not just what's new: who said earlier lines can change.
+    linesProc.command = [cli, "lines", "last=200", "--json"]
     linesProc.running = true
     if (!speakersProc.running) {
       speakersProc.command = [cli, "speakers", "--json"]

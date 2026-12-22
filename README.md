@@ -29,9 +29,11 @@ then check it works with `steno status`.
 - **Omarchy bar:** click the dot for the live transcript, controls, markers (action item, decision, important) and names. Middle-click mutes.
 - **CLI:** `steno help`.
 
-**Who's talking.** In a room, each voice gets a label: S1, S2… On a call (Teams, Zoom or Meet using the mic), your mic is **Me** and the call is **Remote**, split into Remote S1, Remote S2… when several people talk. Name a speaker ("S2 is Beth"), and save their voice to have them recognized next time.
+**Who's talking.** In a room, each voice gets a label: S1, S2… On a call (Teams, Zoom or Meet using the mic), your mic is **Me** and the call is **Remote**, split into Remote S1, Remote S2… when several people talk. Name a speaker ("S2 is Beth"), and save their voice to have them recognized next time. Labels are guesses, good but not perfect, so check before quoting someone.
 
-**Nothing is lost.** Audio and transcript are saved as they're heard, in `~/.local/share/steno/`. If the battery dies or the computer restarts, the meeting is picked up from the saved audio. When a meeting stops, the audio is transcribed again with the whole meeting as context. Audio is deleted after 30 days; transcripts are kept.
+**Which mic.** Steno records the system's default input, and `steno status` says which that is. A conference mic isn't necessarily picked when you plug it in: choose it as the input once, and the system remembers. Voices are easier to tell apart the closer the mic is to them.
+
+**Nothing is lost.** Audio and transcript are saved as they're heard, in `~/.local/share/steno/`. If the battery dies or the computer restarts, the meeting is picked up from the saved audio. When a meeting stops, the audio is transcribed again, more carefully, and who spoke when is worked out from the whole recording. Audio is deleted after 30 days; transcripts are kept.
 
 **Tell people you're transcribing.** Some places, including Pennsylvania, require everyone's consent.
 
@@ -42,6 +44,7 @@ Run `systemctl --user edit steno` and add `Environment=NAME=value` lines under `
 | Variable | What it does |
 |---|---|
 | `STENO_VOCAB` | Comma-separated names and terms, to help with spelling |
+| `STENO_MIC` | Always record this input, whatever the default is (a name from `pactl list short sources`) |
 | `STENO_LANGUAGE` | Spoken language (default `en`; empty to auto-detect) |
 | `STENO_CPU=1` | Use the CPU when there's no GPU |
 | `STENO_SPEAKER_THRESHOLD` | Default `0.45`. Raise it if different people share a label; lower it if one person gets several |

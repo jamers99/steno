@@ -16,6 +16,7 @@
 mod archive;
 mod audio;
 mod cli;
+mod diarize;
 mod engine;
 mod finalize;
 #[cfg(feature = "gui")]
@@ -126,8 +127,13 @@ fn serve(args: &[String]) -> i32 {
     engine.subscribe(move |ev| {
         state_changed();
         match ev {
-            Event::Line(l) if testing => println!("{}", store::format_line(l, &store::Names::new())),
-            Event::Stopped { id, lines } => log::info!("stopped {id}: {lines} lines"),
+            Event::Stopped { id, lines } => {
+                log::info!("stopped {id}: {lines} lines");
+                if testing {
+                    // The live transcript as it was shown (eval-audio.py scores it).
+                    store::read_lines(id).iter().for_each(|l| println!("{}", serde_json::json!(l)));
+                }
+            }
             Event::Recovered { id, lines, .. } => log::info!("recovered {id}: {lines} more lines"),
             _ => {}
         }

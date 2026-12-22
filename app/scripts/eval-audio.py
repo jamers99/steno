@@ -38,11 +38,9 @@ def rttm(path):
     return turns
 
 
-def lines(path):
-    if not path.exists():
-        return []
+def lines(text):
     out = []
-    for l in path.read_text().splitlines():
+    for l in text.splitlines():
         d = json.loads(l)
         if d.get("src") != "mark":
             out.append((d["offset"], d.get("end") or d["offset"], d.get("speaker") or "?", d["text"]))
@@ -74,10 +72,11 @@ def run(folder, binary, keep):
     env = dict(os.environ, STENO_HOME=str(home), STENO_PORT="47950", STENO_TEST_SPEED="4",
                RUST_LOG="warn")
     try:
-        subprocess.run([binary, "serve", "--test-input", f"room={folder / 'audio.wav'}"], env=env,
-                       stdout=subprocess.DEVNULL, timeout=1800, check=True)
-        meeting = next((home / "meetings").iterdir())
-        return lines(meeting / "transcript.jsonl"), lines(meeting / "transcript.final.jsonl")
+        # It prints the live transcript as it was shown when the meeting stopped.
+        live = subprocess.run([binary, "serve", "--test-input", f"room={folder / 'audio.wav'}"], env=env,
+                              stdout=subprocess.PIPE, text=True, timeout=1800, check=True).stdout
+        final = next((home / "meetings").iterdir()) / "transcript.final.jsonl"
+        return lines(live), lines(final.read_text() if final.exists() else "")
     finally:
         if keep:
             print(f"  kept {home}")

@@ -5,8 +5,8 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use whisper_rs::{FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
-                 WhisperVadContext, WhisperVadContextParams};
+use whisper_rs::{DtwMode, DtwModelPreset, DtwParameters, FullParams, SamplingStrategy, WhisperContext,
+                 WhisperContextParameters, WhisperState, WhisperVadContext, WhisperVadContextParams};
 
 use crate::audio::RATE;
 use crate::store;
@@ -25,7 +25,9 @@ pub fn whisper_model_name() -> String {
 }
 
 fn model_url(file: &str) -> String {
-    if file == crate::speakers::EMBEDDING_MODEL {
+    if file == crate::diarize::SEGMENTATION_MODEL {
+        format!("{HF}/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/main/model.onnx")
+    } else if [crate::speakers::EMBEDDING_MODEL, crate::diarize::SPLIT_MODEL].contains(&file) {
         format!("https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/{file}")
     } else if file == VAD_MODEL {
         format!("{HF}/ggml-org/whisper-vad/resolve/main/{file}")
@@ -37,6 +39,9 @@ fn model_url(file: &str) -> String {
 /// Path to a model file, downloading it first if needed. `progress(done, total)` is
 /// called as it downloads.
 pub fn ensure_model(file: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf> {
+    // The live and after-meeting passes may want the same one.
+    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock();
     let path = store::models_dir().join(file);
     if path.exists() {
         return Ok(path);
@@ -85,6 +90,7 @@ pub struct SileroVad {
 
 impl SileroVad {
     pub fn new(model: &Path) -> Result<Self> {
+        gpu();
         let mut params = WhisperVadContextParams::new();
         params.set_n_threads(1);
         params.set_use_gpu(false);
@@ -229,6 +235,21 @@ const HALLUCINATIONS: &[&str] = &[
     "thanks for watching.", "subtitles by the amara.org community", "[blank_audio]",
 ];
 
+/// About how long a word takes to say.
+const WORD_SECS: f64 = 0.4;
+
+/// Which of a model's attention heads follow the audio (whisper.cpp knows this per model).
+fn dtw_preset(model: &str) -> Option<DtwModelPreset> {
+    use DtwModelPreset::*;
+    let size = model.split("-q").next().unwrap_or(model);
+    Some(match size {
+        "tiny" => Tiny, "tiny.en" => TinyEn, "base" => Base, "base.en" => BaseEn,
+        "small" => Small, "small.en" => SmallEn, "medium" => Medium, "medium.en" => MediumEn,
+        "large-v1" => LargeV1, "large-v2" => LargeV2, "large-v3" => LargeV3, "large-v3-turbo" => LargeV3Turbo,
+        _ => return None,
+    })
+}
+
 pub struct Transcriber {
     _ctx: WhisperContext,
     state: WhisperState,
@@ -241,10 +262,17 @@ pub struct Transcriber {
 impl Transcriber {
     pub fn new(model: &Path, name: &str) -> Result<Self> {
         let threads = std::thread::available_parallelism().map(|n| n.get() as i32 - 1).unwrap_or(4).max(1);
-        let gpu = pick_gpu();
+        let gpu = gpu();
         let mut params = WhisperContextParameters::default();
         params.use_gpu(gpu.is_some());
-        params.flash_attn(gpu.is_some());
+        // Word times read off the model's attention (DTW) are much closer than the ones it
+        // guesses, which decides who a word at a change of speaker goes to. Flash attention
+        // doesn't keep what that needs, so it's one or the other.
+        let dtw = dtw_preset(name).filter(|_| crate::speakers::enabled());
+        params.flash_attn(gpu.is_some() && dtw.is_none());
+        if let Some(model_preset) = dtw {
+            params.dtw_parameters(DtwParameters { mode: DtwMode::ModelPreset { model_preset }, ..Default::default() });
+        }
         if let Some((id, _)) = &gpu {
             params.gpu_device(*id);
         }
@@ -261,12 +289,10 @@ impl Transcriber {
         })
     }
 
-    /// The text of `audio` in pieces (roughly sentences) with their times within it.
-    /// `no_context: false` lets Whisper use the prompt as preceding text (for the
-    /// after-meeting pass, which passes the previous lines).
-    /// `words`: a piece per word (with timestamps), to split the text where speakers change.
-    pub fn transcribe_pieces(&mut self, audio: &[f32], prompt: &str, no_context: bool, words: bool)
-                             -> Result<Vec<Piece>> {
+    /// The text of `audio` in pieces with their times within it: words if we're telling
+    /// speakers apart (to split the text where they change), else roughly sentences.
+    pub fn transcribe_pieces(&mut self, audio: &[f32], prompt: &str) -> Result<Vec<Piece>> {
+        let words = crate::speakers::enabled();
         // whisper.cpp ignores clips under a second, so pad short ones with silence.
         let min = RATE as usize * 11 / 10;
         let padded;
@@ -280,7 +306,7 @@ impl Transcriber {
         let mut p = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
         p.set_n_threads(self.threads);
         p.set_language(if self.language.is_empty() { None } else { Some(&self.language) });
-        p.set_no_context(no_context);
+        p.set_no_context(true);
         p.set_suppress_blank(true);
         p.set_print_special(false);
         p.set_print_progress(false);
@@ -293,6 +319,9 @@ impl Transcriber {
             p.set_token_timestamps(true);
             p.set_max_len(1);
             p.set_split_on_word(true);
+            // Otherwise it may go back for the last instant of the audio, and timing words in
+            // under 0.16 s of it aborts the whole process.
+            p.set_single_segment(true);
         }
         self.state.full(p, audio).map_err(|e| anyhow::anyhow!("whisper: {e:?}"))?;
         let mut pieces = vec![];
@@ -303,10 +332,25 @@ impl Transcriber {
             if let Ok(t) = seg.to_str_lossy() {
                 let text = t.trim().to_string();
                 if !text.is_empty() {
-                    let start = (seg.start_timestamp() as f64 / 100.0).clamp(0.0, len);
-                    let end = (seg.end_timestamp() as f64 / 100.0).clamp(start, len);
+                    let mut start = (seg.start_timestamp() as f64 / 100.0).clamp(0.0, len);
+                    let mut end = (seg.end_timestamp() as f64 / 100.0).clamp(start, len);
+                    if words {
+                        // When each token was said (-1: not known); the first starts the word.
+                        let said = (0..seg.n_tokens()).filter_map(|i| seg.get_token(i))
+                            .map(|t| t.token_data().t_dtw).find(|t| *t >= 0);
+                        if let Some(t) = said {
+                            start = (t as f64 / 100.0).clamp(0.0, len);
+                            end = (start + WORD_SECS).min(len);
+                        }
+                    }
                     pieces.push(Piece { start, end, text });
                 }
+            }
+        }
+        if words {
+            // A word lasts until the next one starts, if that's soon.
+            for i in 1..pieces.len() {
+                pieces[i - 1].end = pieces[i - 1].end.min(pieces[i].start).max(pieces[i - 1].start);
             }
         }
         if HALLUCINATIONS.contains(&join(&pieces).to_lowercase().as_str()) {
@@ -329,11 +373,18 @@ pub fn join(pieces: &[Piece]) -> String {
     pieces.iter().map(|p| p.text.as_str()).collect::<Vec<_>>().join(" ").trim().to_string()
 }
 
-
 /// The GPU Whisper will run on (device index and a display name), if this build supports
 /// one and it's present. Prefers a discrete GPU over an integrated one (whose "memory" is
 /// shared system RAM, so it can't be compared), then the most memory.
 /// `STENO_GPU=<index>` overrides it.
+///
+/// Looked up once, and before anything else touches ggml: its Vulkan start-up isn't safe to
+/// run on two threads, and a meeting starts voice detection and Whisper at the same time.
+fn gpu() -> Option<(i32, String)> {
+    static GPU: std::sync::OnceLock<Option<(i32, String)>> = std::sync::OnceLock::new();
+    GPU.get_or_init(pick_gpu).clone()
+}
+
 fn pick_gpu() -> Option<(i32, String)> {
     if crate::store::env("CPU").is_some() {
         return None;
@@ -367,11 +418,6 @@ fn is_integrated(name: &str) -> bool {
     let discrete = ["nvidia", "geforce", "quadro", "radeon rx", "radeon pro", "arc a", "arc b"];
     let integrated = ["intel", "iris", "uhd", "radeon graphics", "radeon(tm) graphics", "vega", "adreno", "apple"];
     !discrete.iter().any(|d| n.contains(d)) && integrated.iter().any(|i| n.contains(i))
-}
-
-/// Whisper's prompt: the vocabulary, then what was said just before.
-pub fn prompt(vocabulary: &str, context: &str) -> String {
-    [vocabulary, context].iter().filter(|s| !s.is_empty()).cloned().collect::<Vec<_>>().join(" ")
 }
 
 /// Whisper prompt biasing recognition towards names and terms likely to come up.

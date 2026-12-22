@@ -346,8 +346,6 @@ mod tests {
 
     #[test]
     fn writes_streams_and_compresses() {
-        let tmp = std::env::temp_dir().join(format!("steno-test-{}", std::process::id()));
-        unsafe { std::env::set_var("STENO_HOME", &tmp) };
         let id = "t1";
         fs::create_dir_all(store::meeting_dir(id)).unwrap();
         let tone: Vec<f32> = (0..RATE as usize * 3).map(|i| ((i as f32) * 0.05).sin() * 0.5).collect();
@@ -372,6 +370,6 @@ mod tests {
         let mut total = 0;
         stream(id, "mic", 0.0, 1600, |_, s| { total += s.len(); true }).unwrap();
         assert_eq!(total, RATE as usize * 6);
-        let _ = fs::remove_dir_all(&tmp);
+        let _ = fs::remove_dir_all(store::meeting_dir(id));
     }
 }

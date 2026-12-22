@@ -12,10 +12,13 @@ argument-hint: "[what you want afterwards, e.g. action items]"
    If the user said what they want (`$ARGUMENTS`, e.g. "and give me action items"), do it now.
 4. For a recap, read the whole transcript with `read_transcript`, following its "More:" hint
    until you've read every page. An improved transcript is made in the background after the
-   meeting (better names and speaker labels); `read_transcript` says which one it returned,
-   and if the improved one isn't ready yet the live one is fine.
-   Write decisions, action items with owners where stated, and open questions. Keep it
-   tight. `★` markers are moments the user flagged: make sure each is covered. Flag names or
+   meeting; `read_transcript` says which one it returned, and if the improved one isn't ready
+   yet the live one is fine. The improved one works out who spoke from the whole meeting, so
+   its speaker labels are better than the live ones, but they're still guesses.
+   Write decisions, action items with owners where stated, and open questions. Give an item
+   an owner only when the words make it clear ("I'll take that", said in answer to "Beth,
+   can you..."), not from the speaker label alone; otherwise leave the owner open and ask.
+   Keep it tight. `★` markers are moments the user flagged: make sure each is covered. Flag names or
    numbers that look misheard.
 5. If speakers are still labelled S1, S2..., and the content makes clear who some are,
    offer to name them (`name_speaker`), and ask before saving anyone's voice.
