@@ -47,6 +47,13 @@ pub fn cluster_threshold() -> f32 {
     store::env_f64("SPEAKER_THRESHOLD", 0.45) as f32
 }
 
+/// How alike two people heard for a while must be to be the same one. Higher, as voiceprints
+/// from more speech are cleaner: in a two-hour meeting on a laptop mic, different people
+/// reached 0.5.
+pub fn person_threshold() -> f32 {
+    cluster_threshold() + 0.1
+}
+
 fn voice_threshold() -> f32 {
     store::env_f64("VOICE_THRESHOLD", 0.55) as f32
 }
@@ -368,7 +375,7 @@ fn same_people(clusters: Vec<Cluster>, names: &store::Names) -> HashMap<String, 
                     continue;
                 }
                 let s = dot(&a.centroid, &b.centroid);
-                let alike = s >= cluster_threshold() && kept;
+                let alike = s >= person_threshold() && kept;
                 if (alike || brief) && best.is_none_or(|(most, ..)| (alike, s) > most) {
                     best = Some(((alike, s), i, j));
                 }

@@ -190,7 +190,7 @@ pub fn whole_meeting(id: &str, source: &str, label: &str, live: &[&Line], progre
     })?;
     hear(start, &block);
 
-    let people = people(fragments, speakers::cluster_threshold());
+    let people = people(fragments, speakers::person_threshold());
     let names = name_people(&people, label, live);
     let spans = people.iter().zip(&names)
         .flat_map(|(p, who)| p.turns.iter().map(|&(start, end)| Span { start, end, who: who.clone() }))
