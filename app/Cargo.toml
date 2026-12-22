@@ -1,6 +1,6 @@
 [package]
 name = "steno"
-version = "0.6.0"
+version = "0.0.0" # the real version is the git tag: see build.rs
 edition = "2024"
 description = "Steno Live: real-time meeting transcription for Claude, on your computer"
 license = "MIT"

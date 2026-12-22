@@ -30,6 +30,9 @@ mod store;
 
 use engine::{Engine, Event, Mode};
 
+/// From the git tag (build.rs).
+pub const VERSION: &str = env!("STENO_VERSION");
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info,rmcp=warn,tracing=warn,zbus=warn")).init();
     whisper_rs::install_logging_hooks(); // keep whisper.cpp's chatter off stderr
@@ -43,7 +46,7 @@ fn main() {
             0
         }
         Some("--version" | "-V") => {
-            println!("steno {}", env!("CARGO_PKG_VERSION"));
+            println!("steno {}", VERSION);
             0
         }
         Some("install") => report(cli::install()),
@@ -120,7 +123,7 @@ fn serve(args: &[String]) -> i32 {
             return 1;
         }
     };
-    log::info!("Steno Live {} — data in {}", env!("CARGO_PKG_VERSION"), store::data_dir().display());
+    log::info!("Steno Live {} — data in {}", VERSION, store::data_dir().display());
     let engine = Engine::new(preload);
     let testing = !test_inputs.is_empty();
     let state_changed = state_file::start(engine.clone());

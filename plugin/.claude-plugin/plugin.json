@@ -1,6 +1,5 @@
 {
   "name": "steno",
-  "version": "0.5.1",
   "description": "Steno Live: real-time meeting transcription for Claude. While you follow a meeting with /steno:start, each message you send carries what was just said. Needs the Steno Live service, which serves the tools and skills itself.",
   "author": {
     "name": "James"
