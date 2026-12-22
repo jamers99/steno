@@ -417,7 +417,7 @@ impl Engine {
                 call_app: None,
                 mic: None,
                 stats: Stats::default(),
-                lines: store::read_lines(&id).len(),
+                lines: store::lines_as_heard(&id).len(),
                 error: None,
                 recent_remote: vec![],
                 tracker: Tracker::load(&id),
@@ -518,7 +518,7 @@ impl Engine {
         let stopped = Local::now();
         self.save_meta(&m, json!({ "status": "stopped", "stopped_at": stopped.to_rfc3339() }));
         m.tracker.save(&m.id);
-        let lines = store::read_lines(&m.id).len();
+        let lines = store::lines_as_heard(&m.id).len();
         let minutes = (stopped - m.started).num_minutes().max(0) as u64;
         self.emit(Event::Stopped { id: m.id.clone(), lines });
         self.emit(Event::State);
@@ -570,7 +570,7 @@ impl Engine {
         let meta = store::get_meta(id);
         let started = started_at(&meta);
         store::update_meta(id, json!({ "status": "recovering", "interrupted": true }));
-        let lines = store::read_lines(id);
+        let lines = store::lines_as_heard(id);
         let tracker = Arc::new(Mutex::new(Tracker::load(id)));
         let prompt = speech::vocabulary_prompt(&store::meta_str(&meta, "vocabulary"));
         let mut added = 0;

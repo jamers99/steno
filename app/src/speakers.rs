@@ -222,6 +222,13 @@ pub struct Cluster {
     pub secs: f32,
 }
 
+impl Cluster {
+    /// About how many seconds were heard. Meetings before 0.5 only counted utterances.
+    fn heard(&self) -> f32 {
+        self.secs.max(self.count as f32)
+    }
+}
+
 /// The speakers heard so far in one meeting, saved in `clusters.json` so they can be named
 /// (and their voice saved) after the meeting too.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -275,17 +282,20 @@ impl Tracker {
     pub fn assign(&mut self, src: &str, embedding: Option<&[f32]>, secs: f64, offset: f64, end: f64) -> String {
         let Some(e) = embedding else {
             // Too short to tell: likely whoever just spoke.
-            if let Some((who, last_end)) = self.last.clone() {
-                if offset - last_end <= FOLLOW_GAP && on_remote(&who) == (src == "remote") {
-                    self.last = Some((who.clone(), end));
-                    return who;
-                }
-            }
-            return "?".into();
+            let Some(who) = self.just_spoke(src, offset) else { return "?".into() };
+            self.last = Some((who.clone(), end));
+            return who;
         };
         let key = self.best(e, src, secs, offset);
         self.last = Some((key.clone(), end));
         key
+    }
+
+    /// Who was talking just before `offset`, on the same side of the call.
+    fn just_spoke(&self, src: &str, offset: f64) -> Option<String> {
+        self.last.as_ref()
+            .filter(|(who, end)| offset - end <= FOLLOW_GAP && on_remote(who) == (src == "remote"))
+            .map(|(who, _)| who.clone())
     }
 
     fn best(&mut self, e: &[f32], src: &str, secs: f64, offset: f64) -> String {
@@ -300,9 +310,7 @@ impl Tracker {
             .filter(|c| on_remote(&c.key) == is_remote)
             .map(|c| (dot(&c.centroid, e), c.key.clone(), c.secs))
             .max_by(|a, b| a.0.total_cmp(&b.0));
-        let following = self.last.as_ref()
-            .filter(|(who, last_end)| offset - last_end <= FOLLOW_GAP && on_remote(who) == is_remote)
-            .map(|(who, _)| who.clone());
+        let following = self.just_spoke(src, offset);
         let new_key = |clusters: &[Cluster]| new_label(src, clusters.iter().map(|c| c.key.as_str()));
         let key = match (voice, cluster) {
             (Some((vs, name)), Some((cs, _, _))) if vs >= cs => name,
@@ -330,7 +338,7 @@ impl Tracker {
         let w = secs.min(10.0) as f32;
         match self.clusters.iter_mut().find(|c| c.key == key) {
             Some(c) => {
-                c.centroid = blend(&c.centroid, c.secs.max(c.count as f32), e, w);
+                c.centroid = blend(&c.centroid, c.heard(), e, w);
                 c.count += 1;
                 c.secs += w;
             }
@@ -339,9 +347,10 @@ impl Tracker {
         key
     }
 
-    /// After the meeting, `people` replace the speakers tracked live on their side of the call.
-    pub fn replace(&mut self, src: &str, people: Vec<Cluster>) {
-        self.clusters.retain(|c| on_remote(&c.key) != (src == "remote"));
+    /// Puts in the people found after the meeting. Live labels they don't use are kept, as
+    /// the live transcript still has them.
+    pub fn replace(&mut self, people: Vec<Cluster>) {
+        self.clusters.retain(|c| people.iter().all(|p| p.key != c.key));
         self.clusters.extend(people);
     }
 
@@ -351,50 +360,57 @@ impl Tracker {
 }
 
 /// Labels that are likely someone who already has one, and the label to show instead. Worked
-/// out afresh as more is heard, so nothing is final. People with a name are never merged.
+/// out afresh as more is heard, so nothing is final.
 pub fn shown_as(id: &str) -> HashMap<String, String> {
-    let clusters = store::read_json(&clusters_path(id))
-        .and_then(|v| serde_json::from_value::<Tracker>(v).ok())
-        .unwrap_or_default().clusters;
-    same_people(clusters, &store::speaker_names(id))
+    same_people(Tracker::load(id).clusters, &store::speaker_names(id)).1
 }
 
-fn same_people(clusters: Vec<Cluster>, names: &store::Names) -> HashMap<String, String> {
-    let named = |c: &Cluster| names.contains_key(&c.key) || label_number(&c.key).is_none();
-    let mut people: Vec<(Cluster, bool)> = clusters.into_iter().map(|c| { let n = named(&c); (c, n) }).collect();
+/// Puts labels that are likely the same person together. Returns the people, and the label
+/// that each merged one is now shown as.
+fn same_people(mut people: Vec<Cluster>, names: &store::Names) -> (Vec<Cluster>, HashMap<String, String>) {
+    // The name the user gave them, or a saved voice's (which is its label).
+    let name = |c: &Cluster| names.get(&c.key).or((label_number(&c.key).is_none()).then_some(&c.key)).cloned();
+    // Whoever comes first keeps their label: people with a name, then the earlier labels.
+    people.sort_by_key(|c| (name(c).is_none(), label_number(&c.key)));
+    let threshold = person_threshold();
     let mut shown: HashMap<String, String> = HashMap::new();
     loop {
-        // The most alike two, or once nobody's alike enough, someone brief and their closest.
-        let mut best: Option<((bool, f32), usize, usize)> = None;
-        for (i, (a, a_named)) in people.iter().enumerate() {
-            for (j, (b, b_named)) in people.iter().enumerate() {
-                // `a` joins `b`: whoever has a name, else the earlier label, is kept.
-                let brief = !a_named && a.secs < PERSON_SECS && a.secs <= b.secs;
-                let kept = *b_named || label_number(&b.key) < label_number(&a.key);
-                if i == j || *a_named || on_remote(&a.key) != on_remote(&b.key) {
+        // The likeliest two to be the same person: they have the same name, else sound alike,
+        // else one is brief and unnamed, and the other is whoever they sound most like.
+        let mut likeliest: Option<(f32, usize, usize)> = None;
+        for (j, b) in people.iter().enumerate() {
+            for (i, a) in people[..j].iter().enumerate() {
+                let (name_a, name_b) = (name(a), name(b));
+                if on_remote(&a.key) != on_remote(&b.key) || (name_a.is_some() && name_b.is_some() && name_a != name_b) {
                     continue;
                 }
-                let s = dot(&a.centroid, &b.centroid);
-                let alike = s >= person_threshold() && kept;
-                if (alike || brief) && best.is_none_or(|(most, ..)| (alike, s) > most) {
-                    best = Some(((alike, s), i, j));
+                let briefer = if a.heard() < b.heard() { a } else { b };
+                let likely = match dot(&a.centroid, &b.centroid) {
+                    _ if name_a.is_some() && name_a == name_b => 2.0,
+                    s if s >= threshold => s,
+                    s if briefer.heard() < PERSON_SECS && name(briefer).is_none() => s - 2.0,
+                    _ => continue,
+                };
+                if likeliest.is_none_or(|(most, ..)| likely > most) {
+                    likeliest = Some((likely, i, j));
                 }
             }
         }
-        let Some((_, i, j)) = best else { return shown };
-        let (a, b) = (people[i].0.clone(), &mut people[j].0);
-        b.centroid = blend(&b.centroid, b.secs, &a.centroid, a.secs);
-        b.secs += a.secs;
-        shown.values_mut().filter(|v| **v == a.key).for_each(|v| *v = b.key.clone());
-        shown.insert(a.key, b.key.clone());
-        people.remove(i);
+        let Some((_, i, j)) = likeliest else { return (people, shown) };
+        let b = people.remove(j);
+        let a = &mut people[i];
+        a.centroid = blend(&a.centroid, a.heard(), &b.centroid, b.heard());
+        a.secs = a.heard() + b.heard();
+        a.count += b.count;
+        shown.values_mut().filter(|v| **v == b.key).for_each(|v| *v = a.key.clone());
+        shown.insert(b.key, a.key.clone());
     }
 }
 
 /// Saves the voice of a meeting's speaker under `name`, from what was heard in that meeting.
 pub fn remember_voice(id: &str, speaker: &str, name: &str) -> Result<()> {
-    let t = Tracker::load(id);
-    let c = t.centroid(speaker)
+    let (people, _) = same_people(Tracker::load(id).clusters, &store::speaker_names(id));
+    let c = people.iter().find(|c| c.key == speaker)
         .ok_or_else(|| anyhow::anyhow!("no voiceprint was recorded for {speaker} in this meeting"))?;
     save_voice(name, &c.centroid, c.count)
 }
@@ -445,7 +461,7 @@ mod tests {
                             c("Remote S1", &[1.0, 0.0, 0.0], 5.0)];
         let shown = |names: &[(&str, &str)]| {
             let names = names.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect();
-            let mut out: Vec<String> = same_people(heard(), &names).into_iter().map(|(a, b)| format!("{a}>{b}")).collect();
+            let mut out: Vec<String> = same_people(heard(), &names).1.into_iter().map(|(a, b)| format!("{a}>{b}")).collect();
             out.sort();
             out
         };
@@ -453,6 +469,11 @@ mod tests {
         // Whoever has a name keeps their label, and two people with names stay apart.
         assert_eq!(shown(&[("S3", "Beth")]), ["S1>S3", "S5>S4", "S6>S2"]);
         assert_eq!(shown(&[("S1", "Al"), ("S3", "Beth")]), ["S5>S4", "S6>S2"]);
+        // Two with the same name are one, however they sound.
+        assert_eq!(shown(&[("S1", "Beth"), ("S2", "Beth")]), ["S2>S1", "S3>S1", "S5>S4", "S6>S4"]);
+        // Saving a voice uses all that was heard of them.
+        let (people, _) = same_people(heard(), &store::Names::new());
+        assert_eq!(people.iter().find(|p| p.key == "S4").map(|p| p.secs), Some(24.0));
     }
 
     #[test]

@@ -123,8 +123,7 @@ BarWidget {
     if (svc === null) return
     if (linesProc.running) { linesProc.again = true; return }
     // All that's shown, not just what's new: who said earlier lines can change.
-    var since = Math.max(0, (Number(svc.lines) || 0) - 200)
-    linesProc.command = [cli, "lines", "since=" + since, "--json"]
+    linesProc.command = [cli, "lines", "last=200", "--json"]
     linesProc.running = true
     if (!speakersProc.running) {
       speakersProc.command = [cli, "speakers", "--json"]

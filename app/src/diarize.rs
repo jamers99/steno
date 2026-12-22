@@ -163,9 +163,10 @@ pub fn split_words(spans: &[Span], words: &[Piece]) -> Vec<(f64, f64, String, St
 // ---------------------------------------------------------------- the whole meeting
 
 /// Works out who spoke when in a saved recording. People keep the label they had live
-/// (`live`: this source's lines), so names given during the meeting still apply. Returns
-/// when each spoke, and their voiceprints.
-pub fn whole_meeting(id: &str, source: &str, label: &str, live: &[&Line], progress: &dyn Fn(f64)) -> Result<(Vec<Span>, Vec<Cluster>)> {
+/// (`live`: this source's lines), so names given during the meeting still apply; someone new
+/// gets one that isn't `taken`. Returns when each spoke, and their voiceprints.
+pub fn whole_meeting(id: &str, source: &str, label: &str, live: &[&Line], taken: Vec<String>,
+                     progress: &dyn Fn(f64)) -> Result<(Vec<Span>, Vec<Cluster>)> {
     let diarizer = Diarizer::load()?;
     let mut fragments: Vec<Voice> = vec![];
     let mut block: Vec<f32> = vec![];
@@ -191,7 +192,7 @@ pub fn whole_meeting(id: &str, source: &str, label: &str, live: &[&Line], progre
     hear(start, &block);
 
     let people = people(fragments, speakers::person_threshold());
-    let names = name_people(&people, label, live);
+    let names = name_people(&people, label, live, taken);
     let spans = people.iter().zip(&names)
         .flat_map(|(p, who)| p.turns.iter().map(|&(start, end)| Span { start, end, who: who.clone() }))
         .collect();
@@ -249,7 +250,7 @@ fn people(fragments: Vec<Voice>, threshold: f32) -> Vec<Voice> {
 
 /// A label for each person: the name of a saved voice, else the live label they had for the
 /// longest (each label goes to one person), else a new one.
-fn name_people(people: &[Voice], label: &str, live: &[&Line]) -> Vec<String> {
+fn name_people(people: &[Voice], label: &str, live: &[&Line], mut taken: Vec<String>) -> Vec<String> {
     let known = speakers::load_voices();
     // Who could be called what: saved voices before live labels, then the best match first.
     let mut claims: Vec<(bool, f64, usize, &str)> = vec![];
@@ -271,7 +272,6 @@ fn name_people(people: &[Voice], label: &str, live: &[&Line]) -> Vec<String> {
             names[i] = Some(who.to_string());
         }
     }
-    let mut taken: Vec<String> = live.iter().filter_map(|l| l.speaker.clone()).collect();
     names.into_iter().map(|n| n.unwrap_or_else(|| {
         let new = speakers::new_label(label, taken.iter().map(String::as_str));
         taken.push(new.clone());
@@ -321,7 +321,7 @@ mod tests {
                       voice(&[(90.0, 120.0)], &[0.0, 0.0, 1.0])];
         // Live, S2 was the first person and half of the second, and S5 the rest of the second.
         let live = [line(0.0, 70.0, "S2"), line(70.0, 90.0, "S5"), line(90.0, 120.0, "?")];
-        assert_eq!(name_people(&people, "room", &live.iter().collect::<Vec<_>>()), ["S2", "S5", "S6"]);
+        assert_eq!(name_people(&people, "room", &live.iter().collect::<Vec<_>>(), vec!["S2".into(), "S5".into(), "S7".into()]), ["S2", "S5", "S8"]);
     }
 
     #[test]

@@ -135,7 +135,7 @@ pub fn all() -> &'static [Op] {
             "Create or update a recurring meeting (series): names and terms that come up, and the \
              people who usually attend. start_meeting with series uses them."),
         op!("lines", None, None, LinesArgs, lines,
-            "Transcript lines from index `since` on, as data (for UIs)."),
+            "The live transcript's lines, as data (for UIs)."),
     ])
 }
 
@@ -277,9 +277,9 @@ pub struct LinesArgs {
     /// Id of a meeting; empty means the active or most recent one.
     #[serde(default)]
     pub meeting: Option<String>,
-    /// Index of the first line wanted (0 = from the start).
+    /// Only this many of the latest lines (all of them if not given).
     #[serde(default)]
-    pub since: Option<usize>,
+    pub last: Option<usize>,
 }
 
 // ---------------------------------------------------------------- helpers
@@ -532,7 +532,7 @@ fn list_meetings(_: &Arc<Engine>, a: ListArgs, _: Caller) -> Result<Output> {
     let text = ids.iter().map(|id| {
         let meta = store::get_meta(id);
         let s = |k: &str| store::meta_str(&meta, k);
-        let lines = store::read_lines(id).len();
+        let lines = store::lines_as_heard(id).len();
         let mut flags = vec![s("mode"), s("status")];
         if meta.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
             flags.push("interrupted".into());
@@ -691,18 +691,18 @@ fn save_series(_: &Arc<Engine>, a: SeriesArgs, _: Caller) -> Result<Output> {
 fn lines(engine: &Arc<Engine>, a: LinesArgs, _: Caller) -> Result<Output> {
     let id = match pick_meeting(engine, a.meeting) {
         Ok(id) => id,
-        Err(_) => return Ok(Output::with("", json!({ "meeting": null, "total": 0, "lines": [] }))),
+        Err(_) => return Ok(Output::with("", json!({ "meeting": null, "lines": [] }))),
     };
     let names = store::speaker_names(&id);
     let all = store::read_lines(&id);
-    let since = a.since.unwrap_or(0).min(all.len());
-    let rows: Vec<Value> = all[since..].iter().map(|l| json!({
+    let shown = &all[all.len().saturating_sub(a.last.unwrap_or(all.len()))..];
+    let rows: Vec<Value> = shown.iter().map(|l| json!({
         "offset": l.offset, "clock": l.clock, "src": l.src, "speaker": l.speaker,
         "who": if l.is_mark() { "★".into() } else { store::speaker_of(l, &names) },
         "text": if l.is_mark() { store::mark_label(&l.text) } else { l.text.clone() },
         "mark": l.is_mark(),
     })).collect();
-    let text = store::format_lines(&all[since..], &names);
-    Ok(Output::with(text, json!({ "meeting": id, "title": store::meta_str(&store::get_meta(&id), "title"), "total": all.len(), "since": since,
+    let text = store::format_lines(shown, &names);
+    Ok(Output::with(text, json!({ "meeting": id, "title": store::meta_str(&store::get_meta(&id), "title"),
                                   "lines": rows, "names": names, "tags": MARK_TAGS })))
 }

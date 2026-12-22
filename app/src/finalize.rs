@@ -36,7 +36,7 @@ pub fn enabled() -> bool {
 
 /// Starts the pass for a meeting in the background (one meeting at a time).
 pub fn queue(engine: &Arc<Engine>, id: &str) {
-    if !enabled() || archive::sources(id).is_empty() || store::read_lines(id).is_empty() {
+    if !enabled() || archive::sources(id).is_empty() || store::lines_as_heard(id).is_empty() {
         return;
     }
     store::update_meta(id, json!({ "final": { "status": "queued" } }));
@@ -136,11 +136,12 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
 fn who_spoke(id: &str, source: &str, label: &str, live: &[Line], progress: &dyn Fn(f64)) -> Vec<Span> {
     let started = std::time::Instant::now();
     let live: Vec<&Line> = live.iter().filter(|l| l.src == label && l.speaker.is_some()).collect();
-    match diarize::whole_meeting(id, source, label, &live, progress) {
+    let mut tracker = Tracker::load(id);
+    let taken = tracker.clusters.iter().map(|c| c.key.clone()).collect();
+    match diarize::whole_meeting(id, source, label, &live, taken, progress) {
         Ok((spans, people)) => {
             log::info!("{id}: {} people spoke in {source} ({:.0}s)", people.len(), started.elapsed().as_secs_f64());
-            let mut tracker = Tracker::load(id);
-            tracker.replace(label, people);
+            tracker.replace(people);
             tracker.save(id);
             spans
         }
