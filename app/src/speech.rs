@@ -39,6 +39,9 @@ fn model_url(file: &str) -> String {
 /// Path to a model file, downloading it first if needed. `progress(done, total)` is
 /// called as it downloads.
 pub fn ensure_model(file: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf> {
+    // The live and after-meeting passes may want the same one.
+    static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock();
     let path = store::models_dir().join(file);
     if path.exists() {
         return Ok(path);
@@ -286,9 +289,10 @@ impl Transcriber {
         })
     }
 
-    /// The text of `audio` in pieces (roughly sentences) with their times within it.
-    /// `words`: a piece per word (with timestamps), to split the text where speakers change.
-    pub fn transcribe_pieces(&mut self, audio: &[f32], prompt: &str, words: bool) -> Result<Vec<Piece>> {
+    /// The text of `audio` in pieces with their times within it: words if we're telling
+    /// speakers apart (to split the text where they change), else roughly sentences.
+    pub fn transcribe_pieces(&mut self, audio: &[f32], prompt: &str) -> Result<Vec<Piece>> {
+        let words = crate::speakers::enabled();
         // whisper.cpp ignores clips under a second, so pad short ones with silence.
         let min = RATE as usize * 11 / 10;
         let padded;
@@ -315,6 +319,9 @@ impl Transcriber {
             p.set_token_timestamps(true);
             p.set_max_len(1);
             p.set_split_on_word(true);
+            // Otherwise it may go back for the last instant of the audio, and timing words in
+            // under 0.16 s of it aborts the whole process.
+            p.set_single_segment(true);
         }
         self.state.full(p, audio).map_err(|e| anyhow::anyhow!("whisper: {e:?}"))?;
         let mut pieces = vec![];

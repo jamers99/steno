@@ -396,12 +396,17 @@ fn same_people(mut people: Vec<Cluster>, names: &store::Names) -> (Vec<Cluster>,
                 }
             }
         }
-        let Some((_, i, j)) = likeliest else { return (people, shown) };
+        let Some((likely, i, j)) = likeliest else { return (people, shown) };
         let b = people.remove(j);
         let a = &mut people[i];
-        a.centroid = blend(&a.centroid, a.heard(), &b.centroid, b.heard());
-        a.secs = a.heard() + b.heard();
-        a.count += b.count;
+        if likely > 0.0 {
+            a.centroid = blend(&a.centroid, a.heard(), &b.centroid, b.heard());
+            a.secs = a.heard() + b.heard();
+            a.count += b.count;
+        } else if a.heard() < b.heard() {
+            // Only a guess, so the brief one doesn't change the other's voiceprint.
+            *a = Cluster { key: a.key.clone(), ..b.clone() };
+        }
         shown.values_mut().filter(|v| **v == b.key).for_each(|v| *v = a.key.clone());
         shown.insert(b.key, a.key.clone());
     }
@@ -409,8 +414,9 @@ fn same_people(mut people: Vec<Cluster>, names: &store::Names) -> (Vec<Cluster>,
 
 /// Saves the voice of a meeting's speaker under `name`, from what was heard in that meeting.
 pub fn remember_voice(id: &str, speaker: &str, name: &str) -> Result<()> {
-    let (people, _) = same_people(Tracker::load(id).clusters, &store::speaker_names(id));
-    let c = people.iter().find(|c| c.key == speaker)
+    let (people, shown) = same_people(Tracker::load(id).clusters, &store::speaker_names(id));
+    let shown_as = shown.get(speaker).map_or(speaker, |s| s.as_str());
+    let c = people.iter().find(|c| c.key == shown_as)
         .ok_or_else(|| anyhow::anyhow!("no voiceprint was recorded for {speaker} in this meeting"))?;
     save_voice(name, &c.centroid, c.count)
 }
@@ -471,9 +477,10 @@ mod tests {
         assert_eq!(shown(&[("S1", "Al"), ("S3", "Beth")]), ["S5>S4", "S6>S2"]);
         // Two with the same name are one, however they sound.
         assert_eq!(shown(&[("S1", "Beth"), ("S2", "Beth")]), ["S2>S1", "S3>S1", "S5>S4", "S6>S4"]);
-        // Saving a voice uses all that was heard of them.
+        // A voiceprint is made of all that sounds like them, but not of brief guesses (S6).
         let (people, _) = same_people(heard(), &store::Names::new());
-        assert_eq!(people.iter().find(|p| p.key == "S4").map(|p| p.secs), Some(24.0));
+        let secs: Vec<(&str, f32)> = people.iter().map(|p| (p.key.as_str(), p.secs)).collect();
+        assert_eq!(secs, [("S1", 70.0), ("Remote S1", 5.0), ("S2", 30.0), ("S4", 24.0)]);
     }
 
     #[test]

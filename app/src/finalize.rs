@@ -94,9 +94,9 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
         let (tx, rx) = bounded::<anyhow::Result<Vec<Line>>>(IN_FLIGHT * 2);
         let mut in_flight = 0usize;
         let mut send = |offset: f64, audio: Vec<f32>| -> anyhow::Result<()> {
-            let (tx, label, vocab, words) = (tx.clone(), label.clone(), vocab.clone(), spans.is_some());
+            let (tx, label, vocab) = (tx.clone(), label.clone(), vocab.clone());
             engine.run_task(Box::new(move |e: &Engine, models: &mut Models| {
-                let _ = tx.send(transcribe(e, models, started, &label, offset, &audio, &vocab, words));
+                let _ = tx.send(transcribe(e, models, started, &label, offset, &audio, &vocab));
             }));
             in_flight += 1;
             if in_flight >= IN_FLIGHT {
@@ -162,15 +162,13 @@ fn set_progress(engine: &Engine, id: &str, p: f64) {
     }
 }
 
-/// Transcribes a window of saved audio: a line per word when speakers are wanted (to be
+/// Transcribes a window of saved audio: a line per word when telling speakers apart (to be
 /// given speakers and joined into lines afterwards), else a line per Whisper segment.
-#[allow(clippy::too_many_arguments)]
 fn transcribe(e: &Engine, models: &mut Models, started: chrono::DateTime<chrono::Local>, label: &str, offset: f64,
-              audio: &[f32], vocab: &str, words: bool)
-              -> anyhow::Result<Vec<Line>> {
+              audio: &[f32], vocab: &str) -> anyhow::Result<Vec<Line>> {
     e.ensure_transcriber(models);
     let t = models.transcriber.as_mut().ok_or_else(|| anyhow::anyhow!("speech model unavailable"))?;
-    let pieces = t.transcribe_pieces(audio, vocab, words)?;
+    let pieces = t.transcribe_pieces(audio, vocab)?;
     Ok(pieces.into_iter().map(|p| engine::spoken(started, label, offset + p.start, offset + p.end, None, p.text)).collect())
 }
 

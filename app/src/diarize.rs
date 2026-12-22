@@ -19,7 +19,7 @@ use crate::archive;
 use crate::audio::RATE;
 use crate::speakers::{self, Cluster, Embedder};
 use crate::speech::{self, Piece};
-use crate::store::Line;
+use crate::store::{self, Line};
 
 pub const SEGMENTATION_MODEL: &str = "pyannote-segmentation-3.0.onnx";
 /// Tells voices apart within a stretch. Much faster than the voiceprint model, which matters
@@ -191,8 +191,12 @@ pub fn whole_meeting(id: &str, source: &str, label: &str, live: &[&Line], taken:
     })?;
     hear(start, &block);
 
-    let people = people(fragments, speakers::person_threshold());
-    let names = name_people(&people, label, live, taken);
+    let (named, voices) = (store::speaker_names(id), speakers::load_voices());
+    let claims = |people: &[Voice]| claims(people, label, live, &named, &voices);
+    let people = combine(fragments, speakers::person_threshold());
+    let known = claims(&people).into_iter().filter(|c| c.by != By::LiveLabel).map(|c| c.person).collect::<Vec<_>>();
+    let people = fold_brief(people, &known);
+    let names = name_people(people.len(), claims(&people), label, taken);
     let spans = people.iter().zip(&names)
         .flat_map(|(p, who)| p.turns.iter().map(|&(start, end)| Span { start, end, who: who.clone() }))
         .collect();
@@ -233,43 +237,76 @@ fn join(voices: &mut Vec<Voice>, from: usize, to: usize) {
     voices.remove(from);
 }
 
-/// The people in a meeting: like `combine`, but then anyone heard too briefly to be sure of
-/// joins whoever they sound most like.
-fn people(fragments: Vec<Voice>, threshold: f32) -> Vec<Voice> {
-    let mut people = combine(fragments, threshold);
-    people.sort_by(|a, b| b.secs().total_cmp(&a.secs()));
-    let sure = people.iter().filter(|p| p.secs() >= MIN_PERSON_SECS).count().max(1);
-    while people.len() > sure {
-        let brief = people.len() - 1;
-        let alike = |i: &usize| speakers::dot(&people[*i].print, &people[brief].print);
-        let closest = (0..sure).max_by(|x, y| alike(x).total_cmp(&alike(y))).unwrap_or(0);
-        join(&mut people, brief, closest);
+/// Gives what was said by anyone heard too briefly to be sure of to whoever they sound most
+/// like, unless we know who they are (`known`).
+fn fold_brief(people: Vec<Voice>, known: &[usize]) -> Vec<Voice> {
+    let (mut sure, mut brief): (Vec<_>, Vec<_>) = people.into_iter().enumerate()
+        .partition(|(i, p)| p.secs() >= MIN_PERSON_SECS || known.contains(i));
+    if sure.is_empty() {
+        sure.append(&mut brief); // a short meeting
     }
-    people
+    for (_, b) in brief {
+        let alike = |p: &Voice| speakers::dot(&p.print, &b.print);
+        if let Some((_, closest)) = sure.iter_mut().max_by(|x, y| alike(&x.1).total_cmp(&alike(&y.1))) {
+            closest.turns.extend(&b.turns);
+        }
+    }
+    sure.into_iter().map(|(_, p)| p).collect()
 }
 
-/// A label for each person: the name of a saved voice, else the live label they had for the
-/// longest (each label goes to one person), else a new one.
-fn name_people(people: &[Voice], label: &str, live: &[&Line], mut taken: Vec<String>) -> Vec<String> {
-    let known = speakers::load_voices();
-    // Who could be called what: saved voices before live labels, then the best match first.
-    let mut claims: Vec<(bool, f64, usize, &str)> = vec![];
-    for (i, p) in people.iter().enumerate() {
-        claims.extend(speakers::matches(&known, label, &p.print).map(|(s, name)| (true, s as f64, i, name)));
-        let mut shared: HashMap<&str, f64> = HashMap::new();
+/// Why someone may be given a label, the best reason last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum By {
+    LiveLabel,
+    SavedVoice,
+    /// A live label that the user gave a name.
+    NamedLabel,
+}
+
+#[derive(Debug)]
+struct Claim {
+    by: By,
+    /// How alike the voices are, or how long they had the live label.
+    score: f64,
+    person: usize,
+    who: String,
+}
+
+/// Who should get each saved voice's name and each live label: the person it fits best, and
+/// nobody else. Someone who only had a little of a live label must not get the name that was
+/// given to its owner.
+fn claims(people: &[Voice], label: &str, live: &[&Line], named: &store::Names, voices: &[speakers::Voice]) -> Vec<Claim> {
+    let mut all: Vec<Claim> = vec![];
+    for (person, p) in people.iter().enumerate() {
+        all.extend(speakers::matches(voices, label, &p.print)
+            .map(|(s, who)| Claim { by: By::SavedVoice, score: s as f64, person, who: who.into() }));
+        let mut had: HashMap<&str, f64> = HashMap::new();
         for l in live {
             let Some(who) = l.speaker.as_deref().filter(|s| *s != "?") else { continue };
             let end = l.end.unwrap_or(l.offset);
-            *shared.entry(who).or_default() += p.turns.iter()
+            *had.entry(who).or_default() += p.turns.iter()
                 .map(|(a, b)| (b.min(end) - a.max(l.offset)).max(0.0)).sum::<f64>();
         }
-        claims.extend(shared.into_iter().filter(|(_, s)| *s > 0.0).map(|(who, s)| (false, s, i, who)));
+        all.extend(had.into_iter().filter(|(_, secs)| *secs > 0.0).map(|(who, score)| Claim {
+            by: if named.contains_key(who) { By::NamedLabel } else { By::LiveLabel }, score, person, who: who.into(),
+        }));
     }
-    claims.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.total_cmp(&a.1)));
-    let mut names: Vec<Option<String>> = vec![None; people.len()];
-    for (_, _, i, who) in claims {
-        if names[i].is_none() && !names.iter().flatten().any(|n| n == who) {
-            names[i] = Some(who.to_string());
+    all.sort_by(|a, b| b.by.cmp(&a.by).then(b.score.total_cmp(&a.score)));
+    let mut seen: Vec<(By, String)> = vec![];
+    all.retain(|c| {
+        let first = !seen.contains(&(c.by, c.who.clone()));
+        seen.push((c.by, c.who.clone()));
+        first
+    });
+    all
+}
+
+/// A label for each person: the best one they have a claim to, else a new one.
+fn name_people(people: usize, claims: Vec<Claim>, label: &str, mut taken: Vec<String>) -> Vec<String> {
+    let mut names: Vec<Option<String>> = vec![None; people];
+    for c in claims {
+        if names[c.person].is_none() && !names.iter().flatten().any(|n| *n == c.who) {
+            names[c.person] = Some(c.who);
         }
     }
     names.into_iter().map(|n| n.unwrap_or_else(|| {
@@ -311,8 +348,12 @@ mod tests {
             out
         };
         assert_eq!(starts(combine(fragments(), 0.7)), [vec![0, 600], vec![40, 700], vec![640]]);
-        assert_eq!(starts(people(fragments(), 0.7)), [vec![0, 600], vec![40, 640, 700]]);
-        assert!(people(vec![], 0.7).is_empty());
+        assert_eq!(starts(fold_brief(combine(fragments(), 0.7), &[])), [vec![0, 600], vec![40, 640, 700]]);
+        // Unless we know who the brief one is, or everyone was brief.
+        assert_eq!(starts(fold_brief(combine(fragments(), 0.7), &[2])), [vec![0, 600], vec![40, 700], vec![640]]);
+        let short = vec![voice(&[(0.0, 15.0)], &[1.0, 0.0]), voice(&[(15.0, 30.0)], &[0.0, 1.0])];
+        assert_eq!(starts(fold_brief(short, &[])), [vec![0], vec![15]]);
+        assert!(fold_brief(vec![], &[]).is_empty());
     }
 
     #[test]
@@ -321,7 +362,18 @@ mod tests {
                       voice(&[(90.0, 120.0)], &[0.0, 0.0, 1.0])];
         // Live, S2 was the first person and half of the second, and S5 the rest of the second.
         let live = [line(0.0, 70.0, "S2"), line(70.0, 90.0, "S5"), line(90.0, 120.0, "?")];
-        assert_eq!(name_people(&people, "room", &live.iter().collect::<Vec<_>>(), vec!["S2".into(), "S5".into(), "S7".into()]), ["S2", "S5", "S8"]);
+        let live: Vec<&Line> = live.iter().collect();
+        let names = |live: &[&Line], named: &[(&str, &str)], voices: &[speakers::Voice]| {
+            let named = named.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect();
+            name_people(3, claims(&people, "room", live, &named, voices), "room", vec!["S2".into(), "S5".into(), "S7".into()])
+        };
+        assert_eq!(names(&live, &[], &[]), ["S2", "S5", "S8"]);
+        // The first is Beth by voice. S2 was mostly hers, so the second doesn't get it.
+        let beth = speakers::Voice { name: "Beth".into(), embedding: vec![1.0, 0.0, 0.0], count: 5, updated: String::new() };
+        let all_s2 = line(0.0, 90.0, "S2");
+        assert_eq!(names(&[&all_s2], &[], &[beth.clone()]), ["Beth", "S8", "S9"]);
+        // What the user called them counts for more than how they sound.
+        assert_eq!(names(&live, &[("S2", "Carol")], &[beth]), ["S2", "S5", "S8"]);
     }
 
     #[test]

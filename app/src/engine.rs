@@ -805,6 +805,7 @@ impl Engine {
             match msg {
                 Some(Ok(Msg::Warm)) => {
                     failed_at = None;
+                    models.diarizer_failed = false;
                     self.ensure_transcriber(&mut models);
                 }
                 Some(Ok(Msg::Job(job))) => {
@@ -846,7 +847,7 @@ impl Engine {
         self.ensure_transcriber(models);
         let t = models.transcriber.as_mut()
             .ok_or_else(|| anyhow::anyhow!(self.model.lock().error.clone().unwrap_or_else(|| "no speech model".into())))?;
-        let pieces = t.transcribe_pieces(audio, prompt, tracker.is_some())?;
+        let pieces = t.transcribe_pieces(audio, prompt)?;
         if pieces.is_empty() {
             return Ok(vec![]);
         }
