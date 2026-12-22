@@ -29,8 +29,9 @@ use serde_json::json;
 
 use crate::archive::{self, AudioWriter};
 use crate::audio::{self, Kind, RATE};
+use crate::diarize::{self, Diarizer, Span};
 use crate::finalize;
-use crate::speakers::{self, Embedder, Tracker};
+use crate::speakers::{self, Tracker};
 use crate::speech::{self, FRAME, FRAME_SEC, Segmenter, Transcriber};
 use crate::store::{self, Line};
 
@@ -96,6 +97,8 @@ pub struct Snapshot {
     pub mode: Option<Mode>,
     pub in_call: bool,
     pub call_app: Option<String>,
+    /// The mic being recorded.
+    pub mic: Option<String>,
     pub started_by: Option<String>,
     pub started_at: Option<String>,
     pub elapsed_secs: u64,
@@ -149,6 +152,7 @@ struct Meeting {
     muted: bool,
     in_call: bool,
     call_app: Option<String>,
+    mic: Option<String>,
     stats: Stats,
     lines: usize,
     error: Option<String>,
@@ -185,24 +189,24 @@ struct Job {
 #[derive(Default)]
 pub struct Models {
     pub transcriber: Option<Transcriber>,
-    embedder: Option<Embedder>,
-    embedder_failed: bool,
+    diarizer: Option<Diarizer>,
+    diarizer_failed: bool,
     last_used: Option<Instant>,
 }
 
 impl Models {
-    /// The speaker model, loaded the first time it's needed (None if it can't be).
-    pub fn embedder(&mut self) -> Option<&Embedder> {
-        if self.embedder.is_none() && !self.embedder_failed && speakers::enabled() {
-            match Embedder::load() {
-                Ok(e) => self.embedder = Some(e),
+    /// The speaker models, loaded the first time they're needed (None if they can't be).
+    fn diarizer(&mut self) -> Option<&Diarizer> {
+        if self.diarizer.is_none() && !self.diarizer_failed && speakers::enabled() {
+            match Diarizer::load() {
+                Ok(d) => self.diarizer = Some(d),
                 Err(e) => {
                     log::warn!("speaker identification unavailable: {e:#}");
-                    self.embedder_failed = true;
+                    self.diarizer_failed = true;
                 }
             }
         }
-        self.embedder.as_ref()
+        self.diarizer.as_ref()
     }
 }
 
@@ -333,6 +337,7 @@ impl Engine {
                 s.mode = Some(m.mode);
                 s.in_call = m.in_call;
                 s.call_app = m.call_app.clone();
+                s.mic = m.mic.clone();
                 s.started_by = Some(m.started_by.clone());
                 s.started_at = Some(m.started.to_rfc3339());
                 s.elapsed_secs = m.elapsed() as u64;
@@ -358,7 +363,7 @@ impl Engine {
     fn save_meta(&self, m: &Meeting, extra: serde_json::Value) {
         let model = self.model.lock();
         store::update_meta(&m.id, json!({
-            "mode": m.mode, "in_call": m.in_call, "call_app": m.call_app, "muted": m.muted,
+            "mode": m.mode, "in_call": m.in_call, "call_app": m.call_app, "mic": m.mic, "muted": m.muted,
             "error": m.error, "device": model.device, "model": model.name,
             "heard": m.stats.heard, "transcribed": m.stats.transcribed, "failed": m.stats.failed,
         }));
@@ -418,6 +423,7 @@ impl Engine {
                 muted: false,
                 in_call: mode == Mode::Call,
                 call_app: None,
+                mic: None,
                 stats: Stats::default(),
                 lines: store::read_lines(&id).len(),
                 error: None,
@@ -427,20 +433,18 @@ impl Engine {
                 stop: Arc::new(AtomicBool::new(false)),
             };
             if test_inputs.is_empty() {
-                if mode == Mode::Auto {
-                    poll_call(&mut m);
-                }
+                update_devices(&mut m, audio::mic_users(), audio::mic_name());
                 m.sources = self.open_sources(&m);
             } else {
                 for (label, path) in test_inputs {
                     m.sources.push(self.spawn_source(Input::File(label.clone(), path.clone()), m.elapsed(), &m.id));
                 }
             }
-            if mode == Mode::Auto && test_inputs.is_empty() {
+            if test_inputs.is_empty() {
                 let e = self.clone();
                 let stop = m.stop.clone();
                 let mid = m.id.clone();
-                std::thread::spawn(move || e.call_detector(mid, stop));
+                std::thread::spawn(move || e.watch_devices(mid, stop));
             }
             self.save_meta(&m, serde_json::Value::Null);
             *slot = Some(m);
@@ -711,7 +715,8 @@ impl Engine {
 
     // --- call detection
 
-    fn call_detector(&self, meeting: String, stop: Arc<AtomicBool>) {
+    /// Keeps up with calls starting and ending, and with the mic being changed.
+    fn watch_devices(&self, meeting: String, stop: Arc<AtomicBool>) {
         loop {
             for _ in 0..(CALL_POLL.as_millis() / 100) {
                 if stop.load(Ordering::SeqCst) {
@@ -719,10 +724,11 @@ impl Engine {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
+            let (apps, mic) = (audio::mic_users(), audio::mic_name());
             let changed = {
                 let mut slot = self.meeting.lock();
                 let Some(m) = slot.as_mut().filter(|m| m.id == meeting) else { return };
-                let changed = poll_call(m);
+                let changed = update_devices(m, apps, mic);
                 if changed {
                     self.save_meta(m, serde_json::Value::Null);
                 }
@@ -827,10 +833,10 @@ impl Engine {
                 None => {
                     let busy = self.meeting.lock().is_some() || !tasks.is_empty() || self.finalizing.lock().is_some();
                     let stale = models.last_used.is_none_or(|t| t.elapsed() >= idle);
-                    if (models.transcriber.is_some() || models.embedder.is_some()) && !busy && stale {
+                    if (models.transcriber.is_some() || models.diarizer.is_some()) && !busy && stale {
                         log::info!("unloading models after {:.0} idle minutes", idle.as_secs_f64() / 60.0);
                         models.transcriber = None;
-                        models.embedder = None;
+                        models.diarizer = None;
                         self.set_model(|s| {
                             s.status = "unloaded".into();
                             s.progress = None;
@@ -849,7 +855,7 @@ impl Engine {
         self.ensure_transcriber(models);
         let t = models.transcriber.as_mut()
             .ok_or_else(|| anyhow::anyhow!(self.model.lock().error.clone().unwrap_or_else(|| "no speech model".into())))?;
-        let pieces = t.transcribe_pieces(audio, prompt, true, tracker.is_some())?;
+        let pieces = t.transcribe_pieces(audio, prompt, tracker.is_some())?;
         if pieces.is_empty() {
             return Ok(vec![]);
         }
@@ -857,14 +863,18 @@ impl Engine {
         let Some(tr) = tracker else {
             return Ok(vec![spoken(started, label, offset, offset + end, None, speech::join(&pieces))]);
         };
-        let turns = match models.embedder() {
-            Some(e) => speakers::turns(e, audio),
-            None => vec![speakers::Turn { start: 0.0, end, embedding: None }],
-        };
-        let who: Vec<String> = turns.iter()
-            .map(|t| tr.assign(label, t.embedding.as_deref(), offset + t.start, offset + t.end))
+        let voices = models.diarizer().map(|d| d.voices(audio)).unwrap_or_default();
+        let mut spans: Vec<Span> = tr.assign_all(label, &voices, offset).iter().zip(&voices)
+            .flat_map(|(who, v)| v.turns.iter().map(|&(start, end)| Span { start, end, who: who.clone() }))
             .collect();
-        Ok(speakers::split_words(&turns, &who, &pieces).into_iter()
+        if spans.is_empty() {
+            spans.push(Span { start: 0.0, end, who: tr.assign(label, None, end, offset, offset + end) });
+        }
+        let mut lines = diarize::split_words(&spans, &pieces);
+        // The lines cover the whole utterance (recovery starts after the last one).
+        if let Some(l) = lines.first_mut() { l.0 = 0.0; }
+        if let Some(l) = lines.last_mut() { l.1 = end; }
+        Ok(lines.into_iter()
             .map(|(start, stop, speaker, text)| spoken(started, label, offset + start, offset + stop, Some(speaker), text))
             .collect())
     }
@@ -950,14 +960,18 @@ fn stop_sources(sources: Vec<SourceHandle>) {
     }
 }
 
-/// Updates the meeting's call state; true if it changed.
-fn poll_call(m: &mut Meeting) -> bool {
-    let apps = audio::mic_users();
-    let in_call = apps.as_ref().map(|a| !a.is_empty()).unwrap_or(true); // can't tell: behave like a call
-    let app = apps.and_then(|a| a.into_iter().next());
-    let changed = (in_call, &app) != (m.in_call, &m.call_app);
-    m.in_call = in_call;
-    m.call_app = app;
+/// Updates the mic being recorded and, in `auto` mode, whether this is a call (`apps`: what
+/// else is using the mic). True if either changed.
+fn update_devices(m: &mut Meeting, apps: Option<Vec<String>>, mic: Option<String>) -> bool {
+    let mut changed = mic != m.mic;
+    m.mic = mic;
+    if m.mode == Mode::Auto {
+        let in_call = apps.as_ref().map(|a| !a.is_empty()).unwrap_or(true); // can't tell: behave like a call
+        let app = apps.and_then(|a| a.into_iter().next());
+        changed |= (in_call, &app) != (m.in_call, &m.call_app);
+        m.in_call = in_call;
+        m.call_app = app;
+    }
     changed
 }
 

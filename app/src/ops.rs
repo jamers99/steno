@@ -345,6 +345,9 @@ pub fn status_line(s: &Snapshot) -> String {
         s.title.clone().unwrap_or(id.clone()), s.lines, s.meeting_dir.clone().unwrap_or_default(),
         s.stats.heard, s.stats.failed
     );
+    if let Some(mic) = &s.mic {
+        out += &format!(" Mic: {mic}.");
+    }
     if let (Some(m), Some(d)) = (&s.model, &s.device) {
         out += &format!(" Model {m} on {d}.");
     }
@@ -466,6 +469,10 @@ pub fn new_lines(engine: &Engine, reader: &str, max_chars: usize) -> Option<Stri
     Some(text)
 }
 
+/// Said with a transcript that has speaker labels, to whoever reads it.
+const SPEAKERS_ARE_GUESSES: &str = "Speaker labels are guesses from people's voices: one person can have two, two \
+people can share one, and short replies can land on the wrong one. Go by the words for who said or owns something.";
+
 fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Output> {
     let id = pick_meeting(engine, a.meeting)?;
     let (lines, improved) = if a.live == Some(true) { (store::read_lines(&id), false) } else { store::best_lines(&id) };
@@ -485,7 +492,8 @@ fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Outpu
     if page.shown == 0 {
         return Ok(Output::text(format!("No lines in that part of '{}' ({} lines in all).", title_of(&id), page.total)));
     }
-    let mut text = format!("Meeting '{}' ({id}), {kind}. Lines {}–{} of {}{}:\n{}",
+    let guesses = if lines.iter().any(|l| l.speaker.is_some()) { format!(" {SPEAKERS_ARE_GUESSES}") } else { String::new() };
+    let mut text = format!("Meeting '{}' ({id}), {kind}.{guesses} Lines {}–{} of {}{}:\n{}",
                            title_of(&id), page.first + 1, page.first + page.shown, page.total,
                            if q.last_minutes.is_some() || q.from_minute.is_some() || q.to_minute.is_some() {
                                " in that window" } else { "" },
@@ -566,9 +574,11 @@ fn list_speakers(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Outpu
         data.push(json!({ "speaker": key, "name": name, "lines": n, "words": words, "sample": sample,
                           "has_voiceprint": tracker.centroid(key).is_some() }));
     }
-    if lines.iter().all(|l| l.speaker.is_none()) {
-        text += "(No voice identification for this meeting.)\n";
-    }
+    text += &if lines.iter().all(|l| l.speaker.is_none()) {
+        "(No voice identification for this meeting.)\n".to_string()
+    } else {
+        format!("{SPEAKERS_ARE_GUESSES}\n")
+    };
     let saved: Vec<String> = voices.iter().map(|v| v.name.clone()).collect();
     text += &if saved.is_empty() { "No saved voices yet.".to_string() } else { format!("Saved voices: {}.", saved.join(", ")) };
     Ok(Output::with(text, json!({ "meeting": id, "speakers": data, "voices": saved })))

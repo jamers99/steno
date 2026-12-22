@@ -16,6 +16,7 @@
 mod archive;
 mod audio;
 mod cli;
+mod diarize;
 mod engine;
 mod finalize;
 #[cfg(feature = "gui")]
