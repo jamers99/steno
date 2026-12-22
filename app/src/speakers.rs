@@ -4,13 +4,14 @@
 //! from a small model run on the CPU with sherpa-onnx. It's compared with saved voices
 //! (`voices/<name>.json`) first, then with the people heard so far in this meeting, so lines
 //! are labelled as they're transcribed: "Beth" for a saved voice, else "S1", "S2"... (or
-//! "Remote S1" on a call). After the meeting, diarize.rs works it out again from the whole
-//! recording.
+//! "Remote S1" on a call). When two labels turn out to be the same person, they're shown as
+//! one (`shown_as`). After the meeting, diarize.rs works it out again from the whole recording.
 //!
 //! Naming a speaker ("S2 is Beth") is stored per meeting in `speakers.json`, never by
 //! rewriting the transcript. Saving their voice keeps the voiceprint so they're recognized
 //! in later meetings. Voiceprints never leave this computer and `forget_voice` deletes them.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -36,6 +37,9 @@ const NEW_SPEAKER_SECS: f64 = 3.0;
 const SETTLED_SECS: f32 = 6.0;
 /// How alike a short clip must be to a speaker to be given to them.
 const SHORT_MATCH: f32 = 0.25;
+
+/// Someone heard for less than this is shown as whoever they sound most like.
+const PERSON_SECS: f32 = 10.0;
 
 /// How alike two stretches of speech (3 s or more) must be to be the same speaker. Measured
 /// on a laptop mic across a table: the same person 0.5–0.75, different people 0.2–0.35.
@@ -124,11 +128,16 @@ fn on_remote(key: &str) -> bool {
     key.starts_with("Remote")
 }
 
+/// The number in "S2" or "Remote S2"; None for a saved voice's name.
+fn label_number(key: &str) -> Option<u32> {
+    key.strip_prefix("Remote ").unwrap_or(key).strip_prefix('S')?.parse().ok()
+}
+
 /// A label for someone new in audio from `src`, given the labels already in use.
 pub fn new_label<'a>(src: &str, used: impl Iterator<Item = &'a str>) -> String {
-    let prefix = if src == "remote" { "Remote S" } else { "S" };
-    let last = used.filter_map(|k| k.strip_prefix(prefix)?.parse::<u32>().ok()).max().unwrap_or(0);
-    format!("{prefix}{}", last + 1)
+    let remote = src == "remote";
+    let last = used.filter(|k| on_remote(k) == remote).filter_map(label_number).max().unwrap_or(0);
+    format!("{}S{}", if remote { "Remote " } else { "" }, last + 1)
 }
 
 // ---------------------------------------------------------------- saved voices
@@ -334,6 +343,47 @@ impl Tracker {
     }
 }
 
+/// Labels that are likely someone who already has one, and the label to show instead. Worked
+/// out afresh as more is heard, so nothing is final. People with a name are never merged.
+pub fn shown_as(id: &str) -> HashMap<String, String> {
+    let clusters = store::read_json(&clusters_path(id))
+        .and_then(|v| serde_json::from_value::<Tracker>(v).ok())
+        .unwrap_or_default().clusters;
+    same_people(clusters, &store::speaker_names(id))
+}
+
+fn same_people(clusters: Vec<Cluster>, names: &store::Names) -> HashMap<String, String> {
+    let named = |c: &Cluster| names.contains_key(&c.key) || label_number(&c.key).is_none();
+    let mut people: Vec<(Cluster, bool)> = clusters.into_iter().map(|c| { let n = named(&c); (c, n) }).collect();
+    let mut shown: HashMap<String, String> = HashMap::new();
+    loop {
+        // The most alike two, or once nobody's alike enough, someone brief and their closest.
+        let mut best: Option<((bool, f32), usize, usize)> = None;
+        for (i, (a, a_named)) in people.iter().enumerate() {
+            for (j, (b, b_named)) in people.iter().enumerate() {
+                // `a` joins `b`: whoever has a name, else the earlier label, is kept.
+                let brief = !a_named && a.secs < PERSON_SECS && a.secs <= b.secs;
+                let kept = *b_named || label_number(&b.key) < label_number(&a.key);
+                if i == j || *a_named || on_remote(&a.key) != on_remote(&b.key) {
+                    continue;
+                }
+                let s = dot(&a.centroid, &b.centroid);
+                let alike = s >= cluster_threshold() && kept;
+                if (alike || brief) && best.is_none_or(|(most, ..)| (alike, s) > most) {
+                    best = Some(((alike, s), i, j));
+                }
+            }
+        }
+        let Some((_, i, j)) = best else { return shown };
+        let (a, b) = (people[i].0.clone(), &mut people[j].0);
+        b.centroid = blend(&b.centroid, b.secs, &a.centroid, a.secs);
+        b.secs += a.secs;
+        shown.values_mut().filter(|v| **v == a.key).for_each(|v| *v = b.key.clone());
+        shown.insert(a.key, b.key.clone());
+        people.remove(i);
+    }
+}
+
 /// Saves the voice of a meeting's speaker under `name`, from what was heard in that meeting.
 pub fn remember_voice(id: &str, speaker: &str, name: &str) -> Result<()> {
     let t = Tracker::load(id);
@@ -375,6 +425,27 @@ mod tests {
         assert!(who == "S1" || who == "S2", "{who}");
         // 4 s unlike everyone: a new person.
         assert_eq!(t.assign("room", Some(&v(&[0.0, 0.0, 1.0])), 4.0, 40.0, 44.0), "S3");
+    }
+
+    #[test]
+    fn labels_for_the_same_person_are_shown_as_one() {
+        let c = |key: &str, print: &[f32], secs: f32| Cluster { key: key.into(), centroid: v(print), count: 1, secs };
+        let heard = || vec![c("S1", &[1.0, 0.0, 0.0], 30.0), c("S2", &[0.0, 1.0, 0.0], 30.0),
+                            c("S3", &[0.9, 0.2, 0.1], 40.0), // sounds like S1
+                            c("S4", &[0.1, 0.3, 1.0], 4.0),
+                            c("S5", &[0.0, 0.1, 1.0], 20.0), // like S4
+                            c("S6", &[-1.0, 0.4, 0.0], 3.0), // brief, like nobody, closest to S2
+                            c("Remote S1", &[1.0, 0.0, 0.0], 5.0)];
+        let shown = |names: &[(&str, &str)]| {
+            let names = names.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect();
+            let mut out: Vec<String> = same_people(heard(), &names).into_iter().map(|(a, b)| format!("{a}>{b}")).collect();
+            out.sort();
+            out
+        };
+        assert_eq!(shown(&[]), ["S3>S1", "S5>S4", "S6>S2"]);
+        // Whoever has a name keeps their label, and two people with names stay apart.
+        assert_eq!(shown(&[("S3", "Beth")]), ["S1>S3", "S5>S4", "S6>S2"]);
+        assert_eq!(shown(&[("S1", "Al"), ("S3", "Beth")]), ["S5>S4", "S6>S2"]);
     }
 
     #[test]

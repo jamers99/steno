@@ -587,7 +587,7 @@ fn list_speakers(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Outpu
 fn name_speaker(engine: &Arc<Engine>, a: NameArgs, _: Caller) -> Result<Output> {
     let id = pick_meeting(engine, a.meeting)?;
     let speaker = a.speaker.trim();
-    let known = store::best_lines(&id).0.iter().chain(store::read_lines(&id).iter())
+    let known = store::best_lines(&id).0.iter().chain(store::lines_as_heard(&id).iter())
         .any(|l| l.speaker.as_deref() == Some(speaker));
     anyhow::ensure!(known, "'{speaker}' isn't a speaker in '{}' (see list_speakers).", title_of(&id));
     let name = a.name.trim();

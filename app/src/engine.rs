@@ -14,7 +14,6 @@
 //! - `call`: always mic ("me") + speaker audio ("remote")
 //! - `room`: mic only ("room")
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
@@ -156,7 +155,6 @@ struct Meeting {
     stats: Stats,
     lines: usize,
     error: Option<String>,
-    last_text: HashMap<String, String>,
     recent_remote: Vec<(f64, String)>,
     tracker: Tracker,
     stop: Arc<AtomicBool>,
@@ -266,12 +264,6 @@ pub fn label_in(source: &str, meta: &serde_json::Map<String, serde_json::Value>)
 /// A transcript line spoken from `start` to `end` seconds into the meeting.
 pub fn spoken(started: DateTime<Local>, src: &str, start: f64, end: f64, speaker: Option<String>, text: String) -> Line {
     Line { offset: round1(start), end: Some(round1(end)), clock: clock_at(started, start), src: src.into(), speaker, text }
-}
-
-/// The last `n` characters of `s`.
-pub fn tail(s: &str, n: usize) -> String {
-    let skip = s.chars().count().saturating_sub(n);
-    s.chars().skip(skip).collect()
 }
 
 impl Engine {
@@ -427,7 +419,6 @@ impl Engine {
                 stats: Stats::default(),
                 lines: store::read_lines(&id).len(),
                 error: None,
-                last_text: HashMap::new(),
                 recent_remote: vec![],
                 tracker: Tracker::load(&id),
                 stop: Arc::new(AtomicBool::new(false)),
@@ -888,8 +879,7 @@ impl Engine {
             match slot.as_mut().filter(|m| m.id == job.meeting) {
                 Some(m) => {
                     m.stats.heard += 1;
-                    let prompt = speech::prompt(&m.prompt, m.last_text.get(&job.label).map_or("", |s| s.as_str()));
-                    (prompt, speaker_id.then(|| m.tracker.clone()))
+                    (m.prompt.clone(), speaker_id.then(|| m.tracker.clone()))
                 }
                 None => (String::new(), None),
             }
@@ -933,7 +923,6 @@ impl Engine {
                 lines.clear();
             }
             if !lines.is_empty() {
-                m.last_text.insert(job.label.clone(), tail(&text, 200));
                 if let Some(t) = tracker.take() {
                     m.tracker = t;
                     m.tracker.save(&m.id);
