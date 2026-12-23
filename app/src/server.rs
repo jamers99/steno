@@ -97,7 +97,7 @@ impl ServerHandler for Mcp {
         let caps = ServerCapabilities::builder().enable_tools();
         let caps = if self.skills.is_some() { caps.enable_resources().enable_skills().build() } else { caps.build() };
         ServerConfig::new(caps)
-            .with_server_info(Implementation::new("steno", env!("CARGO_PKG_VERSION")).with_title("Steno Live"))
+            .with_server_info(Implementation::new("steno", crate::VERSION).with_title("Steno Live"))
             .with_instructions(INSTRUCTIONS)
     }
 

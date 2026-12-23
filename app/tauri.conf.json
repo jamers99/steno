@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Steno Live",
-  "version": "0.5.0",
   "identifier": "dev.jamers99.steno",
   "build": {
     "frontendDist": "ui"

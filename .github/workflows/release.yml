@@ -1,6 +1,5 @@
-# When a release is published on GitHub, attach the Linux build of the tagged commit.
-# It reuses the build CI already made (and tested) for that commit, waiting for it if
-# it's still running. If there is none, or it has expired, it builds it here instead.
+# When a release is published on GitHub, build the tagged commit and attach the Linux and
+# Windows packages. They're only made here, because the version comes from the tag.
 name: Release
 
 on:
@@ -8,44 +7,26 @@ on:
     types: [published]
 
 permissions:
-  contents: write
-  actions: read
-
-env:
-  GH_TOKEN: ${{ github.token }}
-  GH_REPO: ${{ github.repository }}
-  ARTIFACT: steno-linux-x86_64
+  contents: read
 
 jobs:
-  find:
-    runs-on: ubuntu-24.04
-    outputs:
-      run_id: ${{ steps.find.outputs.run_id }}
-    steps:
-      - id: find
-        run: |
-          run=$(gh run list --workflow build.yml --commit "$GITHUB_SHA" --event push --limit 1 --json databaseId --jq '.[0].databaseId // empty')
-          if [ -z "$run" ]; then echo "CI never built $GITHUB_SHA; building it here."; exit 0; fi
-          gh run watch "$run" --exit-status > /dev/null   # fails the release if CI failed
-          artifact=$(gh api "repos/$GH_REPO/actions/runs/$run/artifacts" --jq ".artifacts[] | select(.name == \"$ARTIFACT\" and .expired == false) | .id")
-          if [ -z "$artifact" ]; then echo "CI's build of $GITHUB_SHA has expired; building it here."; exit 0; fi
-          echo "Using the build from CI run $run."
-          echo "run_id=$run" >> "$GITHUB_OUTPUT"
-
   build:
-    needs: find
-    if: needs.find.outputs.run_id == ''
     uses: ./.github/workflows/build.yml
 
   attach:
-    needs: [find, build]
-    if: always() && needs.find.result == 'success' && needs.build.result != 'failure' && needs.build.result != 'cancelled'
+    needs: build
+    # If one platform fails, the other's package is still attached.
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: ${{ env.ARTIFACT }}
-          run-id: ${{ needs.find.outputs.run_id || github.run_id }}
-          github-token: ${{ github.token }}
-      # Same file name in every release, so .../releases/latest/download/<name> always works.
-      - run: gh release upload "${{ github.event.release.tag_name }}" "$ARTIFACT.tar.gz" --clobber
+          merge-multiple: true
+      # Same file names in every release, so .../releases/latest/download/<name> always works.
+      - run: gh release upload "$TAG" steno-* --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}

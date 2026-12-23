@@ -16,7 +16,15 @@ claude plugin marketplace add jamers99/steno && claude plugin install steno@jame
 
 **Updates:** run `mise up` (or `omarchy update` if you're on Omarchy). The service switches to the new version on its own once no meeting is running.
 
-Or paste this into Claude Code:
+**Windows:** download and run [the installer](https://github.com/jamers99/steno/releases/latest/download/steno-windows-x86_64-setup.exe), which needs a GPU driver with Vulkan (the normal one). It isn't signed, so Windows may warn about it: choose "More info", then "Run anyway". Steno Live runs in the tray; to connect Claude Code to it:
+
+```bash
+claude mcp add --scope user --transport http steno http://127.0.0.1:47821/mcp
+```
+
+To update, run the newest installer.
+
+On Linux, you can also paste this into Claude Code:
 
 ```text
 Install Steno Live by following the Install section of https://github.com/jamers99/steno,
@@ -54,5 +62,5 @@ Run `systemctl --user edit steno` and add `Environment=NAME=value` lines under `
 
 - **Build and install:** `mise run build-gpu && app/target/release/steno install`. This needs Rust, cmake and `glslc` (on Arch, the `shaderc` package).
 - **Tests:** `cd app && cargo test`. `mise run test-audio` scores speaker labels on test recordings.
-- **Windows:** `cargo build --release --features gui` builds a tray app. Register it with `claude mcp add --scope user --transport http steno http://127.0.0.1:47821/mcp`.
-- **Releases:** publishing a release on GitHub attaches CI's build of the tagged commit.
+- **Windows:** `cargo build --release --features gui` builds the tray app for the CPU. For the GPU build and the installer, see `.github/workflows/build.yml`.
+- **Releases:** publishing a release on GitHub builds the tagged commit and attaches the Linux and Windows packages. The version comes from the tag.

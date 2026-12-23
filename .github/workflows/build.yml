@@ -1,3 +1,5 @@
+# Pushes to main are built and tested on Linux. The packages (and the whole Windows build)
+# are only made for a release, or when this workflow is started by hand.
 name: Build
 
 on:
@@ -13,22 +15,27 @@ on:
       - "!.claude-plugin/**"
       - "app/skills/**"
   workflow_dispatch:
-  workflow_call: # the release workflow builds with this when CI has no build of the tagged commit
+  workflow_call: # the release workflow builds the tagged commit with this
+
+env:
+  # The version, from the release's tag. Otherwise empty, and app/build.rs asks `git describe`.
+  STENO_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+  # whisper.cpp builds ggml with -march=native by default, so the release ran only on CPUs
+  # like the runner's: v0.6.0 used AVX-512 and died with SIGILL on an i7-13700H.
+  # whisper-rs-sys passes GGML_* variables to CMake; build for any AVX2 x86-64 CPU instead.
+  GGML_NATIVE: "OFF"
+  GGML_AVX: "ON"
+  GGML_AVX2: "ON"
+  GGML_FMA: "ON"
+  GGML_F16C: "ON"
 
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    # whisper.cpp builds ggml with -march=native by default, so the release ran only on CPUs
-    # like the runner's: v0.6.0 used AVX-512 and died with SIGILL on an i7-13700H.
-    # whisper-rs-sys passes GGML_* variables to CMake; build for any AVX2 x86-64 CPU instead.
-    env:
-      GGML_NATIVE: "OFF"
-      GGML_AVX: "ON"
-      GGML_AVX2: "ON"
-      GGML_FMA: "ON"
-      GGML_F16C: "ON"
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # `git describe` needs the history and tags
 
       - name: Install build tools
         run: sudo apt-get update && sudo apt-get install -y cmake clang libclang-dev glslc libvulkan-dev
@@ -59,10 +66,84 @@ jobs:
         run: node ui/omarchy/jamers99.steno/tests/model.test.mjs
 
       - name: Package
+        if: github.event_name != 'push'
         working-directory: app/target/release
         run: tar czf "$GITHUB_WORKSPACE/steno-linux-x86_64.tar.gz" steno *.so
 
       - uses: actions/upload-artifact@v7
+        if: github.event_name != 'push'
         with:
           name: steno-linux-x86_64
           path: steno-linux-x86_64.tar.gz
+
+  windows:
+    if: github.event_name != 'push'
+    runs-on: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      # whisper.cpp's build nests folders so deep that app/target/ hits Windows' path limit.
+      CARGO_TARGET_DIR: D:/t
+      # From around the time of whisper-rs's whisper.cpp: the shader compiler in 1.4.370
+      # rejects its shaders ("RoundingModeRTE ... must not be specified multiple times").
+      VULKAN_SDK_VERSION: 1.4.313.2
+      # Link the C++ runtime in, so the app runs without the Visual C++ Redistributable.
+      RUSTFLAGS: -C target-feature=+crt-static
+      TAURI_CLI: "@tauri-apps/cli@2.13.1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Install the Vulkan SDK
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -o "$env:RUNNER_TEMP/vulkan-sdk.exe" "https://sdk.lunarg.com/sdk/download/$env:VULKAN_SDK_VERSION/windows/vulkansdk-windows-X64-$env:VULKAN_SDK_VERSION.exe"
+          Start-Process -Wait "$env:RUNNER_TEMP/vulkan-sdk.exe" "--accept-licenses --default-answer --confirm-command install"
+          "VULKAN_SDK=C:\VulkanSDK\$env:VULKAN_SDK_VERSION" >> $env:GITHUB_ENV
+          "C:\VulkanSDK\$env:VULKAN_SDK_VERSION\Bin" >> $env:GITHUB_PATH
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # For the installer and the .exe's file properties; the code gets it from app/build.rs.
+      - name: Get the version
+        run: |
+          version=${STENO_VERSION:-$(git describe --tags --match 'v[0-9]*')}
+          echo "APP_VERSION=${version#v}" >> "$GITHUB_ENV"
+          echo "TAURI_VERSION={\"version\":\"${version#v}\"}" >> "$GITHUB_ENV"
+
+      - name: Build (Vulkan GPU, window and tray app)
+        working-directory: app
+        run: npx --yes "$TAURI_CLI" build --no-bundle --features gui,vulkan --config "$TAURI_VERSION"
+
+      - name: Unit tests
+        working-directory: app
+        run: cargo test --release --features gui,vulkan
+
+      - name: Package
+        working-directory: app
+        run: |
+          npx --yes "$TAURI_CLI" bundle --bundles nsis --features gui,vulkan --config "$TAURI_VERSION" \
+            --config "{\"bundle\":{\"resources\":{\"$CARGO_TARGET_DIR/release/*.dll\":\"\"}}}"
+          cp "$CARGO_TARGET_DIR"/release/bundle/nsis/*-setup.exe "$GITHUB_WORKSPACE/steno-windows-x86_64-setup.exe"
+
+      # The installed app has to start by itself: everything it needs is in the installer.
+      - name: Try the installer
+        shell: pwsh
+        run: |
+          Start-Process -Wait ./steno-windows-x86_64-setup.exe /S
+          $dir = "$env:LOCALAPPDATA/Steno Live"
+          Get-ChildItem $dir | Format-Table Name, Length
+          $env:PATH = "$env:SystemRoot/System32"
+          $p = Start-Process -Wait -PassThru "$dir/steno.exe" --version -RedirectStandardOutput version.txt
+          if ($p.ExitCode -ne 0) { throw "steno.exe exited with $($p.ExitCode)" }
+          $says = Get-Content version.txt
+          $properties = (Get-Item "$dir/steno.exe").VersionInfo.ProductVersion
+          "It says '$says', and its file properties '$properties'."
+          if ($says -ne "steno $env:APP_VERSION" -or $properties -ne $env:APP_VERSION) { throw "expected version $env:APP_VERSION" }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: steno-windows-x86_64
+          path: steno-windows-x86_64-setup.exe

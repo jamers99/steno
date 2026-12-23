@@ -192,8 +192,9 @@ fn write_widget() -> Result<bool> {
     let mut changed = false;
     for (name, text) in WIDGET_FILES {
         let path = widget_dir().join(name);
+        let text = text.replace("@VERSION@", crate::VERSION);
         std::fs::create_dir_all(path.parent().unwrap())?;
-        if std::fs::read_to_string(&path).ok().as_deref() != Some(*text) {
+        if std::fs::read_to_string(&path).ok().as_ref() != Some(&text) {
             std::fs::write(&path, text)?;
             changed = true;
         }
