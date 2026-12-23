@@ -6,7 +6,7 @@ import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
-// Steno Live in the bar: a record dot (dim when idle, red while recording, amber when
+// Steno Live in the bar: a pen nib (red while recording; an amber crossed-out mic when
 // muted) with the elapsed time, and a card with the live transcript and controls.
 //
 // It watches the state file the service rewrites whenever something changes, so an
@@ -15,14 +15,15 @@ import "Model.js" as Model
 BarWidget {
   id: root
   moduleName: "jamers99.steno"
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: barContent.implicitWidth
+  implicitHeight: barContent.implicitHeight
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   readonly property string home: Quickshell.env("HOME")
   readonly property string runtimeDir: Quickshell.env("XDG_RUNTIME_DIR")
   readonly property string cli: home + "/.local/bin/steno"
+  readonly property string version: "@VERSION@" // filled in when installed
   readonly property string statePath: runtimeDir + "/steno/state.json"
 
   // The service's state as last written (null: not running).
@@ -39,6 +40,7 @@ BarWidget {
   property string shownMeeting: ""
   property string shownTitle: ""
   property var speakerList: []
+  property bool naming: false // a new list would wipe the name being typed
   property string flash: ""
 
   readonly property color recordColor: Commons.Color.urgent
@@ -114,7 +116,7 @@ BarWidget {
     stdout: StdioCollector {
       onStreamFinished: {
         var d = Model.parseReply(text)
-        if (d !== null) root.speakerList = Model.speakers(d, 12)
+        if (d !== null && !root.naming) root.speakerList = Model.speakers(d, 12)
       }
     }
   }
@@ -141,24 +143,49 @@ BarWidget {
 
   // ---------------------------------------------------------------- the bar
 
-  WidgetButton {
-    id: button
-    anchors.fill: parent
-    bar: root.bar
-    // md-record; md-microphone_off when muted
-    text: (root.phase === "muted" ? "\u{F036D}" : "\u{F044A}")
-          + (root.live ? " " + Model.elapsed(root.svc.started_at, root.nowMs) : "")
-    foreground: root.phase === "muted" ? root.mutedColor
-              : root.phase === "recording" ? root.recordColor
-              : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
-    dimmed: !root.live
-    tooltipText: root.phase === "off" ? strings.t("tooltip.off")
-               : root.phase === "muted" ? strings.t("tooltip.muted")
-               : root.live ? strings.t("tooltip.recording").arg(Model.elapsed(root.svc.started_at, root.nowMs))
-               : strings.t("tooltip.idle")
-    onPressed: function(mouseButton) {
-      if (mouseButton === Qt.MiddleButton && root.live) root.run(["toggle-mute"])
-      else root.popupOpen = !root.popupOpen
+  // A clear bar takes its text colour from the wallpaper, where the theme's red and amber
+  // can wash out: keep the hue, but go dark or light along with that text.
+  function barTint(c) {
+    if (!bar || !bar.transparent) return c
+    return Qt.hsla(c.hslHue, Math.max(c.hslSaturation, 0.65), bar.barForeground.hslLightness > 0.5 ? 0.72 : 0.27, 1)
+  }
+
+  readonly property string tooltip: phase === "off" ? strings.t("tooltip.off")
+                                  : phase === "muted" ? strings.t("tooltip.muted")
+                                  : live ? strings.t("tooltip.recording").arg(Model.elapsed(svc.started_at, nowMs))
+                                  : strings.t("tooltip.idle")
+  function press(mouseButton) {
+    if (mouseButton === Qt.MiddleButton && live) run(["toggle-mute"])
+    else popupOpen = !popupOpen
+  }
+
+  Grid {
+    id: barContent
+    anchors.centerIn: parent
+    // One column without the time too, or its (negative) spacing would eat into the icon's slot.
+    columns: root.vertical || !root.live ? 1 : 2
+    // The icon's slot has room around it; close it up to the time.
+    columnSpacing: -Style.space(9)
+
+    WidgetButton {
+      bar: root.bar
+      // md-fountain_pen_tip; md-microphone_off when muted
+      text: root.phase === "muted" ? "\u{F036D}" : "\u{F0D13}"
+      active: root.live
+      activeColor: root.barTint(root.phase === "muted" ? root.mutedColor : root.recordColor)
+      tooltipText: root.tooltip
+      onPressed: function(mouseButton) { root.press(mouseButton) }
+    }
+    WidgetButton {
+      bar: root.bar
+      horizontalMargin: 7
+      // In the bar's own colour, so it's as easy to read as the clock.
+      text: {
+        var time = root.live ? Model.elapsed(root.svc.started_at, root.nowMs) : ""
+        return root.vertical ? time.replace(/:/g, "\n") : time
+      }
+      tooltipText: root.tooltip
+      onPressed: function(mouseButton) { root.press(mouseButton) }
     }
   }
 
@@ -172,8 +199,11 @@ BarWidget {
     wrapMode: Text.Wrap
   }
 
-  PopupCard {
+  // Not a PopupCard: that only gets keys once the pointer has left it and come back, so
+  // the title and names couldn't be typed in.
+  KeyboardPanel {
     id: popup
+    focusTarget: column
     anchorItem: root
     bar: root.bar
     owner: root
@@ -184,6 +214,7 @@ BarWidget {
     Column {
       id: column
       width: parent.width
+      Keys.onEscapePressed: root.close()
       spacing: Style.space(8)
 
       // Header: title and what's happening.
@@ -227,8 +258,9 @@ BarWidget {
               root.run(["rename", "title=" + title, "meeting=" + root.shownMeeting])
               root.shownTitle = title
             }
-            focus = false
+            column.forceActiveFocus()
           }
+          Keys.onEscapePressed: column.forceActiveFocus() // back to the title as it was
           onActiveFocusChanged: if (!activeFocus) text = current
         }
       }
@@ -438,9 +470,11 @@ BarWidget {
               placeholderText: strings.t("speaker.namePlaceholder")
               text: modelData.name
               font.family: Style.font.family
+              onActiveFocusChanged: root.naming = activeFocus
               onAccepted: {
                 var name = Model.cleanName(text)
                 if (name !== "") root.run(["name", "speaker=" + modelData.key, "name=" + name, "meeting=" + root.shownMeeting])
+                column.forceActiveFocus()
               }
             }
             Label {
@@ -457,10 +491,13 @@ BarWidget {
       }
 
       Label {
-        visible: root.live
+        // The panel's own version too if it's older: the shell keeps running it until it restarts.
+        readonly property string service: root.svc ? root.svc.version || "" : ""
         font.pixelSize: Style.font.caption
         color: root.dimText
-        text: strings.t("saved")
+        text: (root.live ? strings.t("saved") + " · " : "")
+              + (service !== "" && service !== root.version ? strings.t("version.stalePanel").arg(service).arg(root.version)
+                 : "v" + root.version)
       }
     }
   }

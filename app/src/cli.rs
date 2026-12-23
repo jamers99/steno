@@ -250,7 +250,7 @@ pub fn install() -> Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         if on_bar {
-            println!("✓ on the bar: click the dot for the transcript; middle-click mutes");
+            println!("✓ on the bar: click the pen for the transcript; middle-click mutes");
         } else {
             println!("  Put it on the bar with: omarchy plugin enable {WIDGET_ID} --section right");
         }

@@ -17,6 +17,7 @@
   "model.failed": "Speech model failed: %1",
   "recovering": "Recovering an interrupted meeting…",
   "finalizing": "Improving the transcript… %1%",
+  "version.stalePanel": "v%1 · panel still v%2",
   "saved": "Saved as it's heard",
   "lastMeeting": "Last meeting · not recording",
   "empty": "The transcript appears here as people talk.",

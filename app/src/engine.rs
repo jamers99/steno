@@ -83,6 +83,7 @@ pub struct Progress {
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
+    pub version: &'static str,
     pub status: &'static str, // idle | recording | muted
     pub model_status: String, // unloaded | downloading | loading | ready | failed
     pub model_progress: Option<f32>,
@@ -311,6 +312,7 @@ impl Engine {
         let finalizing = self.finalizing.lock().clone();
         let m = self.meeting.lock();
         let mut s = Snapshot {
+            version: crate::VERSION,
             status: "idle",
             model_status: status,
             model_progress: progress,

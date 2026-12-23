@@ -65,7 +65,7 @@ function speakers(data, max) {
     var key = String(s.speaker || "")
     // Speaker keys are short labels like S2 or "Remote S1"; anything else is skipped.
     if (!/^[A-Za-z0-9 ?]{1,20}$/.test(key)) continue
-    out.push({ key: key, name: clip(s.name || "", 40), lines: Number(s.lines) || 0, sample: clip(s.sample, 90) })
+    out.push({ key: key, name: clip(s.name || "", 40), sample: clip(s.sample, 90) })
   }
   return out
 }
