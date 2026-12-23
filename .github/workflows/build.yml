@@ -110,6 +110,7 @@ jobs:
       - name: Get the version
         run: |
           version=${STENO_VERSION:-$(git describe --tags --match 'v[0-9]*')}
+          echo "APP_VERSION=${version#v}" >> "$GITHUB_ENV"
           echo "TAURI_VERSION={\"version\":\"${version#v}\"}" >> "$GITHUB_ENV"
 
       - name: Build (Vulkan GPU, window and tray app)
@@ -127,11 +128,6 @@ jobs:
             --config "{\"bundle\":{\"resources\":{\"$CARGO_TARGET_DIR/release/*.dll\":\"\"}}}"
           cp "$CARGO_TARGET_DIR"/release/bundle/nsis/*-setup.exe "$GITHUB_WORKSPACE/steno-windows-x86_64-setup.exe"
 
-      - uses: actions/upload-artifact@v7
-        with:
-          name: steno-windows-x86_64
-          path: steno-windows-x86_64-setup.exe
-
       # The installed app has to start by itself: everything it needs is in the installer.
       - name: Try the installer
         shell: pwsh
@@ -139,8 +135,15 @@ jobs:
           Start-Process -Wait ./steno-windows-x86_64-setup.exe /S
           $dir = "$env:LOCALAPPDATA/Steno Live"
           Get-ChildItem $dir | Format-Table Name, Length
-          (Get-Item "$dir/steno.exe").VersionInfo | Format-List ProductName, ProductVersion, FileVersion
           $env:PATH = "$env:SystemRoot/System32"
           $p = Start-Process -Wait -PassThru "$dir/steno.exe" --version -RedirectStandardOutput version.txt
-          Get-Content version.txt
           if ($p.ExitCode -ne 0) { throw "steno.exe exited with $($p.ExitCode)" }
+          $says = Get-Content version.txt
+          $properties = (Get-Item "$dir/steno.exe").VersionInfo.ProductVersion
+          "It says '$says', and its file properties '$properties'."
+          if ($says -ne "steno $env:APP_VERSION" -or $properties -ne $env:APP_VERSION) { throw "expected version $env:APP_VERSION" }
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: steno-windows-x86_64
+          path: steno-windows-x86_64-setup.exe
