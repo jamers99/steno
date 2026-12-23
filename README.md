@@ -34,7 +34,8 @@ then check it works with `steno status`.
 ## Use
 
 - **Claude Code:** `/steno:start` (or `/steno:start room STP board`), then ask questions as the meeting goes. `/steno:stop` ends it and offers a recap.
-- **Omarchy bar:** click the pen for the live transcript, controls, markers (action item, decision, important) and names. Middle-click mutes.
+- **Omarchy bar:** click the pen for the live transcript, controls, markers (action item, decision, important) and names. Middle-click mutes, right-click quits.
+- **Quit and start:** quitting stops the service and takes the pen off the bar. Open **Steno Live** from the app launcher to start it again; it also starts when you log in.
 - **CLI:** `steno help`.
 
 **Who's talking.** In a room, each voice gets a label: S1, S2… On a call (Teams, Zoom or Meet using the mic), your mic is **Me** and the call is **Remote**, split into Remote S1, Remote S2… when several people talk. Name a speaker ("S2 is Beth"), and save their voice to have them recognized next time. Labels are guesses, good but not perfect, so check before quoting someone.

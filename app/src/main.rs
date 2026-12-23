@@ -145,7 +145,7 @@ fn serve(args: &[String]) -> i32 {
     rt.spawn(server::serve_on(listener, engine.clone()));
     let done = std::sync::Arc::new(tokio::sync::Notify::new());
     if !testing {
-        cli::refresh_widget();
+        cli::refresh_installed();
         // After an upgrade (`mise up`, which `omarchy update` runs), exit once nothing is
         // being recorded or finished, and systemd starts the new version.
         let (e, done) = (engine.clone(), done.clone());

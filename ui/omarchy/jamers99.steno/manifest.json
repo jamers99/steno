@@ -10,7 +10,7 @@
   "entryPoints": { "barWidget": "Panel.qml" },
   "barWidget": {
     "displayName": "Steno Live",
-    "description": "Recording status and time in the bar; click for the live transcript, start/stop, mute, quick markers and speaker names.",
+    "description": "Recording status and time in the bar; click for the live transcript, start/stop, mute, quick markers and speaker names; right-click to quit.",
     "category": "Status",
     "allowMultiple": false,
     "defaultSection": "right"

@@ -1,6 +1,17 @@
 {
-  "description": "Chats where Claude uses the Steno Live meeting tools follow the meeting: each message you send there carries what was just said. Other chats get nothing, and nothing happens when the service isn't running.",
+  "description": "Chats where Claude uses the Steno Live meeting tools follow the meeting: each message you send there carries what was just said. Other chats get nothing. When Steno Live isn't running, Claude is told so, to pass on if a meeting comes up.",
   "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/note-if-off.sh\" SessionStart",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "mcp__.*steno.*__(start_meeting|catch_up|meeting_status|read_transcript)",
@@ -19,6 +30,18 @@
           {
             "type": "command",
             "command": "curl -sf -m 1 -H 'X-Steno: 1' -H 'Content-Type: application/json' --data-binary @- \"http://127.0.0.1:${STENO_PORT:-47821}/api/hook\" || true",
+            "timeout": 3
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "mcp__.*steno.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/note-if-off.sh\" PostToolUseFailure",
             "timeout": 3
           }
         ]
