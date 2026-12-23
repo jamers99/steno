@@ -7,7 +7,7 @@ The README covers what it is and how to use it. This file covers what isn't obvi
 - Build with `app/scripts/build-gpu.sh` (or `mise run build-gpu`), and run the unit tests with `app/scripts/build-gpu.sh test`. The script sets up the Vulkan headers; plain `cargo test --features vulkan` fails on machines without them. `cargo build`/`cargo test` without features gives a CPU build.
 - Bar widget tests: `node ui/omarchy/jamers99.steno/tests/model.test.mjs`.
 - After changing speaker labelling, run `mise run test-audio` before and after and compare the scores (`app/tests/audio/fetch.sh` downloads the recordings first).
-- To see a change for real, rebuild and run `app/target/release/steno install`. It restarts the service on the new build. Check `steno status` first so you don't stop a meeting.
+- To see a change for real, check `steno status` so you don't stop a meeting, rebuild, and swap the build in (README, "Try your build"). Copy `lib*.so` too if you bumped sherpa-onnx. `STENO_VERSION=0.6.2-dev` when building sets the version it shows.
 
 ## Layout
 

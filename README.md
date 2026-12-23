@@ -60,7 +60,16 @@ Run `systemctl --user edit steno` and add `Environment=NAME=value` lines under `
 
 ## Development
 
-- **Build and install:** `mise run build-gpu && app/target/release/steno install`. This needs Rust, cmake and `glslc` (on Arch, the `shaderc` package).
+- **Build:** `mise run build-gpu`. This needs Rust, cmake and `glslc` (on Arch, the `shaderc` package).
+- **Try your build:** with Steno installed through mise, put it in place of the installed version, when no meeting is running:
+
+  ```bash
+  install app/target/release/steno "$(readlink -f ~/.local/bin/steno)"
+  systemctl --user restart steno
+  omarchy restart shell   # only if you changed the bar widget
+  ```
+
+  The next release replaces it with `mise up`. To go back sooner, run `mise install -f github:jamers99/steno@<version>` with the version you had. (Don't use `app/target/release/steno install` for this: Steno would stay on your build until `mise exec -- steno install`.)
 - **Tests:** `cd app && cargo test`. `mise run test-audio` scores speaker labels on test recordings.
 - **Windows:** `cargo build --release --features gui` builds the tray app for the CPU. For the GPU build and the installer, see `.github/workflows/build.yml`.
 - **Releases:** publishing a release on GitHub builds the tagged commit and attaches the Linux and Windows packages. The version comes from the tag.
