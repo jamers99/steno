@@ -92,9 +92,7 @@ fn busy(engine: &Engine, id: Option<&str>) -> bool {
     let s = engine.snapshot();
     let finishing = id.is_some_and(|id| {
         let queued = store::get_meta(id).get("final").and_then(|f| f["status"].as_str()) == Some("queued");
-        let compressing = std::fs::read_dir(archive::audio_dir(id))
-            .map(|rd| rd.filter_map(|x| x.ok()).any(|x| x.path().is_dir())).unwrap_or(false);
-        queued || compressing
+        queued || archive::uncompressed(id)
     });
     s.status != "idle" || s.finalizing.is_some() || !s.recovering.is_empty() || finishing
 }
@@ -199,5 +197,10 @@ fn serve(args: &[String]) -> i32 {
     log::info!("shutting down");
     engine.stop();
     state_file::remove();
+    // Exit at once, with no cleanup: the after-meeting pass may be running, and crashes when
+    // the speech libraries are torn down under it. The next start finishes it (`recover`).
+    #[cfg(unix)]
+    unsafe { libc::_exit(0) }
+    #[cfg(not(unix))]
     0
 }

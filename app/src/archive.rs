@@ -269,6 +269,11 @@ impl flacenc::source::Source for ChunkSource {
     }
 }
 
+/// Whether a meeting has audio that `compress` hasn't got to.
+pub fn uncompressed(id: &str) -> bool {
+    sources(id).iter().any(|s| !flac_path(id, s).exists() && !chunks(id, s).is_empty())
+}
+
 /// Turns each source's chunks into one FLAC file and removes the chunks.
 pub fn compress(id: &str) -> Result<()> {
     use flacenc::component::BitRepr;
@@ -363,7 +368,9 @@ mod tests {
         stream(id, "mic", 2.5, 1600, |o, s| { seen.push((o, s.len())); true }).unwrap();
         assert!((seen[0].0 - 2.5).abs() < 0.001, "{:?}", seen[0]);
         assert!(seen.iter().any(|(o, _)| (*o - 5.0).abs() < 0.001));
+        assert!(uncompressed(id));
         compress(id).unwrap();
+        assert!(!uncompressed(id));
         assert!(flac_path(id, "mic").exists());
         assert!(!chunk_dir(id, "mic").exists());
         assert!((duration(id, "mic") - 6.0).abs() < 0.01);
