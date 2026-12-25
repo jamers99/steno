@@ -7,7 +7,8 @@ import qs.Ui
 import "Model.js" as Model
 
 // Steno Live in the bar: a pen nib (red while recording; an amber crossed-out mic when
-// muted) with the elapsed time, and a card with the live transcript and controls.
+// muted) with the elapsed time, and a card with the live transcript and controls. Right-click
+// to quit: the service stops, and the widget is gone until Steno Live is opened again.
 //
 // It watches the state file the service rewrites whenever something changes, so an
 // idle widget runs no timers or processes. Commands go through the `steno` CLI, always
@@ -15,8 +16,9 @@ import "Model.js" as Model
 BarWidget {
   id: root
   moduleName: "jamers99.steno"
-  implicitWidth: barContent.implicitWidth
-  implicitHeight: barContent.implicitHeight
+  visible: phase !== "off"
+  implicitWidth: visible ? barContent.implicitWidth : 0
+  implicitHeight: visible ? barContent.implicitHeight : 0
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -33,7 +35,9 @@ BarWidget {
   property double nowMs: Date.now()
 
   property bool popupOpen: false
-  function close() { popupOpen = false }
+  property bool menuOpen: false
+  function close() { popupOpen = false; menuOpen = false }
+  onPhaseChanged: if (phase === "off") close()
 
   // What the card shows: the current (or last) meeting's lines and speakers.
   property var lines: []
@@ -150,13 +154,19 @@ BarWidget {
     return Qt.hsla(c.hslHue, Math.max(c.hslSaturation, 0.65), bar.barForeground.hslLightness > 0.5 ? 0.72 : 0.27, 1)
   }
 
-  readonly property string tooltip: phase === "off" ? strings.t("tooltip.off")
-                                  : phase === "muted" ? strings.t("tooltip.muted")
+  readonly property string tooltip: phase === "muted" ? strings.t("tooltip.muted")
                                   : live ? strings.t("tooltip.recording").arg(Model.elapsed(svc.started_at, nowMs))
                                   : strings.t("tooltip.idle")
   function press(mouseButton) {
-    if (mouseButton === Qt.MiddleButton && live) run(["toggle-mute"])
-    else popupOpen = !popupOpen
+    if (mouseButton === Qt.MiddleButton && live) {
+      run(["toggle-mute"])
+      return
+    }
+    var menu = mouseButton === Qt.RightButton
+    var opening = menu ? !menuOpen : !popupOpen
+    close() // the bar has room for one of them at a time
+    if (opening && menu) menuOpen = true
+    else if (opening) popupOpen = true
   }
 
   Grid {
@@ -186,6 +196,29 @@ BarWidget {
       }
       tooltipText: root.tooltip
       onPressed: function(mouseButton) { root.press(mouseButton) }
+    }
+  }
+
+  // ---------------------------------------------------------------- the right-click menu
+
+  PopupCard {
+    id: menu
+    anchorItem: root
+    bar: root.bar
+    owner: root
+    open: root.menuOpen
+    padding: Style.spacing.sm
+    contentWidth: menu.fittedContentWidth(quitRow.contentWidth + menu.verticalContentInset)
+    contentHeight: menu.fittedContentHeight(quitRow.height)
+
+    PopupMenuRow {
+      id: quitRow
+      text: root.live ? strings.t("action.stopAndQuit") : strings.t("action.quit")
+      onTriggered: {
+        root.close()
+        // The service finishes the last words of a meeting before it exits.
+        Quickshell.execDetached(["systemctl", "--user", "stop", "steno"])
+      }
     }
   }
 
@@ -269,7 +302,6 @@ BarWidget {
         width: parent.width
         color: root.dimText
         text: {
-          if (root.phase === "off") return strings.t("status.off")
           if (!root.live) return root.shownMeeting !== "" ? strings.t("lastMeeting") : strings.t("status.idle")
           var parts = [root.phase === "muted" ? strings.t("status.muted")
                        : strings.t("status.recording") + " " + Model.elapsed(root.svc.started_at, root.nowMs)]
@@ -312,7 +344,6 @@ BarWidget {
       Rectangle {
         width: parent.width
         height: Style.space(260)
-        visible: root.phase !== "off"
         color: "transparent"
         border.color: Qt.rgba(root.textColor.r, root.textColor.g, root.textColor.b, 0.12)
         border.width: 1
@@ -374,7 +405,6 @@ BarWidget {
       // Controls.
       Row {
         spacing: Style.space(6)
-        visible: root.phase !== "off"
 
         Button {
           text: root.live ? strings.t("action.stop") : strings.t("action.start")
@@ -401,15 +431,6 @@ BarWidget {
             Quickshell.execDetached(["xdg-open", root.home + "/.local/share/steno/meetings/" + root.shownMeeting])
             root.close()
           }
-        }
-      }
-
-      Row {
-        visible: root.phase === "off"
-        Button {
-          text: strings.t("action.startService")
-          bordered: true
-          onClicked: Quickshell.execDetached(["systemctl", "--user", "start", "steno"])
         }
       }
 
@@ -448,7 +469,7 @@ BarWidget {
       Column {
         width: parent.width
         spacing: Style.space(4)
-        visible: root.speakerList.length > 0 && root.phase !== "off"
+        visible: root.speakerList.length > 0
 
         Label {
           font.pixelSize: Style.font.caption
