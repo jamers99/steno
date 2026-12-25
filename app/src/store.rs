@@ -200,7 +200,7 @@ fn read_jsonl(path: &Path) -> Vec<Line> {
     out
 }
 
-/// The live transcript as shown: see `lines_by_person` and `just_me`.
+/// The live transcript as shown: see `by_person` and `just_me`.
 pub fn read_lines(id: &str) -> Vec<Line> {
     just_me(lines_by_person(id), &speaker_names(id))
 }
@@ -218,16 +218,28 @@ fn just_me(mut lines: Vec<Line>, names: &Names) -> Vec<Line> {
     lines
 }
 
-/// The live transcript, with labels that turned out to be the same person made one.
+/// The live transcript, see `by_person`.
 pub fn lines_by_person(id: &str) -> Vec<Line> {
-    let mut lines = lines_as_heard(id);
-    let shown = crate::speakers::shown_as(id);
-    for who in lines.iter_mut().filter_map(|l| l.speaker.as_mut()) {
-        if let Some(s) = shown.get(who) {
-            *who = s.clone();
-        }
-    }
-    lines
+    by_person(id, lines_as_heard(id)).into_iter().map(|(_, l)| l).collect()
+}
+
+/// Lines of the live transcript, with labels that turned out to be the same person made one,
+/// and without what the mic heard of the far side of the call. With each line's index in the
+/// transcript as it was written.
+fn by_person(id: &str, lines: Vec<Line>) -> Vec<(usize, Line)> {
+    let mut people = crate::speakers::Tracker::load(id).clusters;
+    let (remote, also_remote) = (crate::echo::Remote::new(&lines), crate::speakers::also_remote(&people));
+    people.retain(|p| !also_remote.contains(&p.key));
+    let shown = crate::speakers::shown_as(people, &speaker_names(id));
+    lines.into_iter().enumerate()
+        .filter(|(_, l)| !remote.is_heard_in(l, &also_remote))
+        .map(|(i, mut l)| {
+            if let Some(s) = l.speaker.as_ref().and_then(|who| shown.get(who)) {
+                l.speaker = Some(s.clone());
+            }
+            (i, l)
+        })
+        .collect()
 }
 
 /// The live transcript, as it was written during the meeting.
@@ -341,12 +353,14 @@ pub fn take_new_lines(id: &str, reader: &str) -> Vec<Line> {
     let _ = fs::create_dir_all(&dir);
     let cursor = dir.join(format!("{}.json", if safe.is_empty() { "default" } else { &safe }));
     let seen = read_json(&cursor).and_then(|v| v["line"].as_u64()).unwrap_or(0) as usize;
-    let lines = read_lines(id);
+    let lines = lines_as_heard(id);
     if lines.len() <= seen {
         return vec![];
     }
     let _ = write_json(&cursor, &json!({ "line": lines.len() }));
-    lines[seen..].to_vec()
+    let (at, lines): (Vec<usize>, Vec<Line>) = by_person(id, lines).into_iter().unzip();
+    let first_new = at.partition_point(|i| *i < seen);
+    just_me(lines, &speaker_names(id)).split_off(first_new)
 }
 
 // ---------- paging ----------

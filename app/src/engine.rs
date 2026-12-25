@@ -29,6 +29,7 @@ use serde_json::json;
 use crate::archive::{self, AudioWriter};
 use crate::audio::{self, Device, Devices, Kind, RATE};
 use crate::diarize::{self, Diarizer, Span};
+use crate::echo;
 use crate::finalize;
 use crate::speakers::{self, Tracker};
 use crate::speech::{self, FRAME, FRAME_SEC, Segmenter, Transcriber};
@@ -980,7 +981,7 @@ impl Engine {
             if job.label == "remote" {
                 m.recent_remote.retain(|(o, _)| job.offset - o < 30.0);
                 m.recent_remote.push((job.offset, text.clone()));
-            } else if job.label == "me" && is_echo(&m.recent_remote, job.offset, &text) {
+            } else if job.label == "me" && echo::is_echo(&m.recent_remote, job.offset, &text) {
                 lines.clear();
             }
             if !lines.is_empty() {
@@ -1035,27 +1036,6 @@ fn update_devices(m: &mut Meeting, now: &Devices) -> bool {
 /// one, still that one as long as it's there: people often keep talking when they've hung up.
 fn follow(used: Option<&Device>, before: Option<String>, all: &[Device]) -> Option<String> {
     used.map(|d| d.id.clone()).or_else(|| before.filter(|id| all.iter().any(|d| d.id == *id)))
-}
-
-/// The words of a text, to compare it with another.
-pub fn words(s: &str) -> Vec<String> {
-    s.split_whitespace().map(|w| w.trim_matches(|c: char| ".,!?".contains(c)).to_lowercase()).collect()
-}
-
-/// On speakers, the mic re-hears the remote side. Spot those copies.
-fn is_echo(recent_remote: &[(f64, String)], offset: f64, text: &str) -> bool {
-    let w = words(text);
-    if w.len() < 4 {
-        return false; // too short to tell an echo from agreement ("sounds good")
-    }
-    recent_remote.iter().any(|(o, rt)| {
-        if (o - offset).abs() > 6.0 {
-            return false;
-        }
-        let r = words(rt);
-        let common = w.iter().filter(|x| r.contains(x)).count();
-        2.0 * common as f64 / (w.len() + r.len()) as f64 > 0.75
-    })
 }
 
 #[cfg(test)]

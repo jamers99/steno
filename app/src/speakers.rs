@@ -12,7 +12,7 @@
 //! rewriting the transcript. Saving their voice keeps the voiceprint so they're recognized
 //! in later meetings. Voiceprints never leave this computer and `forget_voice` deletes them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 
@@ -357,8 +357,16 @@ impl Tracker {
 
 /// Labels that are likely someone who already has one, and the label to show instead. Worked
 /// out afresh as more is heard, so nothing is final.
-pub fn shown_as(id: &str) -> HashMap<String, String> {
-    same_people(Tracker::load(id).clusters, &store::speaker_names(id)).1
+pub fn shown_as(people: Vec<Cluster>, names: &store::Names) -> HashMap<String, String> {
+    same_people(people, names).1
+}
+
+/// Labels on the mic that sound like someone on the far side of the call: the mic hears them
+/// from the speakers, or they're in the room and on the call.
+pub fn also_remote(people: &[Cluster]) -> HashSet<String> {
+    let (remote, mic): (Vec<_>, Vec<_>) = people.iter().partition(|c| on_remote(&c.key));
+    mic.into_iter().filter(|m| remote.iter().any(|r| dot(&m.centroid, &r.centroid) >= person_threshold()))
+        .map(|m| m.key.clone()).collect()
 }
 
 /// Puts labels that are likely the same person together. Returns the people, and the label

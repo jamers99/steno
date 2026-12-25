@@ -9,7 +9,7 @@
 //! to `transcript.final.jsonl`; the live transcript is kept as it was.
 //!
 //! On a call, the mic may hear the far side from the speakers. What it heard of them is
-//! dropped (`drop_echo`), as the call's own audio has it too.
+//! dropped (echo.rs), as the call's own audio has it too.
 //!
 //! The words are transcribed on the transcription thread between live utterances, so a
 //! meeting that starts meanwhile doesn't wait for them. Speakers are worked out on a thread
@@ -24,6 +24,7 @@ use serde_json::json;
 
 use crate::archive;
 use crate::diarize::{self, Span};
+use crate::echo;
 use crate::engine::{self, Engine, Models, Progress};
 use crate::speakers::{self, Tracker};
 use crate::speech;
@@ -148,7 +149,7 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
         }
         if label == "me" {
             let heard = out.split_off(first);
-            let kept = drop_echo(heard, out.iter().filter(|l| l.src == "remote"));
+            let kept = echo::drop(heard, &out, &speakers::also_remote(&Tracker::load(id).clusters));
             out.extend(kept);
         }
     }
@@ -163,45 +164,6 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, &path)?;
     Ok(lines.len())
-}
-
-/// An echo is heard within this long of the original (word times are off by a little too).
-const ECHO_SECS: f64 = 1.0;
-/// A pause this long ends a phrase.
-const PHRASE_GAP: f64 = 0.6;
-/// A phrase is an echo if this much of it was said on the far side at that moment...
-const ECHO_MATCH: f64 = 0.6;
-/// ...and it's at least this many words. Fewer could be both saying "sounds good".
-const ECHO_WORDS: usize = 4;
-
-/// Drops what the mic heard of the far side of a call through the speakers, phrase by phrase:
-/// the same words at the same moment. (Lines are words here, or whole Whisper segments when
-/// not telling speakers apart.)
-fn drop_echo<'a>(mut mic: Vec<Line>, remote: impl Iterator<Item = &'a Line>) -> Vec<Line> {
-    mic.sort_by(|a, b| a.offset.total_cmp(&b.offset));
-    let mut remote: Vec<(f64, String)> = remote.flat_map(timed_words).collect();
-    remote.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let said = |(at, word): &(f64, String)| {
-        let from = remote.partition_point(|(t, _)| *t < at - ECHO_SECS);
-        remote[from..].iter().take_while(|(t, _)| *t <= at + ECHO_SECS).any(|(_, w)| w == word)
-    };
-    let same_phrase = |a: &Line, b: &Line| a.speaker == b.speaker && b.offset - a.end.unwrap_or(a.offset) <= PHRASE_GAP;
-    let mut out = vec![];
-    for phrase in mic.chunk_by(same_phrase) {
-        let words: Vec<(f64, String)> = phrase.iter().flat_map(timed_words).collect();
-        let echoed = words.iter().filter(|w| said(w)).count();
-        if words.len() < ECHO_WORDS || (echoed as f64) < ECHO_MATCH * words.len() as f64 {
-            out.extend_from_slice(phrase);
-        }
-    }
-    out
-}
-
-/// The words of a line, and about when each was said.
-fn timed_words(l: &Line) -> Vec<(f64, String)> {
-    let words = engine::words(&l.text);
-    let each = (l.end.unwrap_or(l.offset) - l.offset) / words.len().max(1) as f64;
-    words.into_iter().enumerate().map(|(i, w)| (l.offset + i as f64 * each, w)).collect()
 }
 
 /// Who spoke when in a source: from the whole recording, or if that fails, as it was live.
@@ -263,30 +225,4 @@ fn join_words(mut words: Vec<Line>) -> Vec<Line> {
         lines.push(w);
     }
     lines
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn said(src: &str, speaker: &str, from: f64, text: &str) -> Vec<Line> {
-        text.split(' ').enumerate().map(|(i, w)| {
-            let offset = from + i as f64 * 0.3;
-            Line { offset, end: Some(offset + 0.3), clock: String::new(), src: src.into(), speaker: Some(speaker.into()), text: w.into() }
-        }).collect()
-    }
-
-    #[test]
-    fn what_the_mic_hears_of_the_far_side_is_dropped() {
-        let remote = [said("remote", "Remote S1", 10.0, "Can we ship the new sales report by Friday?"),
-                      said("remote", "Remote S1", 20.0, "Sounds good."),
-                      said("remote", "Remote S1", 30.0, "I think we should wait for the data.")].concat();
-        let mic = [said("me", "S2", 10.2, "can we ship a new sales report by Friday"), // the speakers
-                   said("me", "S1", 13.5, "Yes, I can ship the report by Friday."), // an answer
-                   said("me", "S1", 20.1, "Sounds good."), // both said it
-                   said("me", "S1", 30.0, "No, the numbers are already in the folder.")].concat(); // at once
-        let left = join_words(drop_echo(mic, remote.iter()));
-        let text: Vec<&str> = left.iter().map(|l| l.text.as_str()).collect();
-        assert_eq!(text, ["Yes, I can ship the report by Friday.", "Sounds good.", "No, the numbers are already in the folder."]);
-    }
 }
