@@ -171,7 +171,7 @@ struct Meeting {
 impl Meeting {
     /// Seconds since the meeting started (wall clock, so a resumed meeting's times stay right).
     fn elapsed(&self) -> f64 {
-        (Local::now() - self.started).num_milliseconds().max(0) as f64 / 1000.0
+        elapsed(self.started)
     }
 
     /// The device to record, or None for the default one.
@@ -245,6 +245,10 @@ pub struct Engine {
 
 pub fn clock_at(started: DateTime<Local>, offset: f64) -> String {
     (started + chrono::Duration::milliseconds((offset * 1000.0) as i64)).format("%H:%M:%S").to_string()
+}
+
+fn elapsed(started: DateTime<Local>) -> f64 {
+    (Local::now() - started).num_milliseconds().max(0) as f64 / 1000.0
 }
 
 pub fn round1(x: f64) -> f64 {
@@ -446,7 +450,7 @@ impl Engine {
                 m.sources = self.open_sources(&m);
             } else {
                 for (label, path) in test_inputs {
-                    m.sources.push(self.spawn_source(Input::File(label.clone(), path.clone()), m.elapsed(), &m.id));
+                    m.sources.push(self.spawn_source(Input::File(label.clone(), path.clone()), &m, None));
                 }
             }
             if test_inputs.is_empty() {
@@ -466,7 +470,7 @@ impl Engine {
 
     fn open_sources(self: &Arc<Self>, m: &Meeting) -> Vec<SourceHandle> {
         let kinds: &[Kind] = if m.mode == Mode::Room { &[Kind::Mic] } else { &[Kind::Mic, Kind::Monitor] };
-        kinds.iter().map(|&k| self.spawn_source(Input::Device(k, m.device(k).clone()), m.elapsed(), &m.id)).collect()
+        kinds.iter().map(|&k| self.spawn_source(Input::Device(k, m.device(k).clone()), m, None)).collect()
     }
 
     /// Mute stops capture entirely (the mic is released); unmute starts it again.
@@ -635,9 +639,11 @@ impl Engine {
 
     // --- sources
 
-    fn spawn_source(self: &Arc<Self>, input: Input, base_offset: f64, meeting: &str) -> SourceHandle {
+    /// Starts recording a source. If it takes over from an `old` one, that's let go first, so
+    /// it's never recorded from two devices at once.
+    fn spawn_source(self: &Arc<Self>, input: Input, m: &Meeting, old: Option<SourceHandle>) -> SourceHandle {
         let stop = Arc::new(AtomicBool::new(false));
-        let (e, s, mid) = (self.clone(), stop.clone(), meeting.to_string());
+        let (e, s, mid, started) = (self.clone(), stop.clone(), m.id.clone(), m.started);
         let device = match &input {
             Input::Device(kind, id) => Some((*kind, id.clone())),
             Input::File(..) => None,
@@ -645,7 +651,8 @@ impl Engine {
         let thread = std::thread::Builder::new()
             .name(format!("src-{}", input.name()))
             .spawn(move || {
-                if let Err(err) = e.run_source(&input, base_offset, &mid, &s) {
+                stop_sources(old.into_iter().collect());
+                if let Err(err) = e.run_source(&input, elapsed(started), &mid, &s) {
                     if !s.load(Ordering::SeqCst) {
                         log::error!("capture failed: {err:#}");
                         if let Some(m) = e.meeting.lock().as_mut().filter(|m| m.id == mid) {
@@ -749,46 +756,27 @@ impl Engine {
                 if changed {
                     self.save_meta(m, serde_json::Value::Null);
                 }
+                self.switch_devices(m, &now);
                 changed
             };
             if changed {
                 self.emit(Event::State);
             }
-            self.switch_devices(&meeting, &now);
         }
     }
 
-    /// Moves the recording to the devices the call uses now. The old device is let go first,
-    /// so a source never records two at once.
-    fn switch_devices(self: &Arc<Self>, meeting: &str, now: &Devices) {
-        let default = |kind: Kind| now.default(kind).map(|d| &d.id);
-        for tries in 0..100 {
-            {
-                let mut slot = self.meeting.lock();
-                let Some(m) = slot.as_mut().filter(|m| m.id == meeting && !m.stop.load(Ordering::SeqCst)) else { return };
-                let mut waiting = false;
-                for i in 0..m.sources.len() {
-                    let s = &m.sources[i];
-                    let Some((kind, recorded)) = &s.device else { continue };
-                    let (kind, wanted) = (*kind, m.device(*kind).clone());
-                    if tries == 0 && recorded.as_ref().or(default(kind)) != wanted.as_ref().or(default(kind)) {
-                        s.stop.store(true, Ordering::SeqCst);
-                    }
-                    if !s.stop.load(Ordering::SeqCst) {
-                        continue;
-                    }
-                    if s.thread.as_ref().is_some_and(|t| !t.is_finished()) {
-                        waiting = true;
-                        continue;
-                    }
-                    log::info!("recording {} now", wanted.as_deref().unwrap_or("the default device"));
-                    m.sources[i] = self.spawn_source(Input::Device(kind, wanted), m.elapsed(), meeting);
-                }
-                if !waiting {
-                    return;
-                }
+    /// Moves the recording to the devices the call uses now.
+    fn switch_devices(self: &Arc<Self>, m: &mut Meeting, now: &Devices) {
+        for i in 0..m.sources.len() {
+            let Some((kind, recorded)) = &m.sources[i].device else { continue };
+            let (kind, wanted) = (*kind, m.device(*kind).clone());
+            let default = now.default(kind).map(|d| &d.id);
+            if recorded.as_ref().or(default) == wanted.as_ref().or(default) {
+                continue;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            log::info!("recording {} now", wanted.as_deref().unwrap_or("the default device"));
+            let old = m.sources.remove(i);
+            m.sources.insert(i, self.spawn_source(Input::Device(kind, wanted), m, Some(old)));
         }
     }
 
@@ -1022,8 +1010,8 @@ fn update_devices(m: &mut Meeting, now: &Devices) -> bool {
         m.call_app = app.map(|a| a.name.clone());
     }
     if m.mode != Mode::Room {
-        m.call_mic = follow(app.and_then(|a| a.mic.as_ref()), m.call_mic.take(), now.all(Kind::Mic));
-        m.call_speaker = follow(app.and_then(|a| a.speaker.as_ref()), m.call_speaker.take(), now.all(Kind::Monitor));
+        m.call_mic = follow(app.and_then(|a| a.mic.as_ref()), m.call_mic.take(), &now.mics);
+        m.call_speaker = follow(app.and_then(|a| a.speaker.as_ref()), m.call_speaker.take(), &now.speakers);
     }
     m.mic = match &m.call_mic {
         Some(id) => now.mics.iter().find(|d| d.id == *id),

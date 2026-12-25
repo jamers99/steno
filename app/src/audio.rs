@@ -66,10 +66,6 @@ pub struct Devices {
 }
 
 impl Devices {
-    pub fn all(&self, kind: Kind) -> &[Device] {
-        if kind == Kind::Mic { &self.mics } else { &self.speakers }
-    }
-
     pub fn default(&self, kind: Kind) -> Option<&Device> {
         if kind == Kind::Mic { self.default_mic.as_ref() } else { self.default_speaker.as_ref() }
     }
@@ -196,23 +192,22 @@ mod linux {
     pub fn devices() -> Devices {
         let (sources, sinks) = (list("sources").unwrap_or_default(), list("sinks").unwrap_or_default());
         let (mic, monitor) = (crate::store::env("MIC"), crate::store::env("MONITOR"));
-        let mut d = Devices {
-            apps: list("source-outputs").map(|o| apps(&o, &list("sink-inputs").unwrap_or_default(), &sources, &sinks)),
-            mics: sources.iter().filter(|s| !is_monitor(s)).map(device).collect(),
-            speakers: sinks.iter().map(device).collect(),
-            default_mic: None,
-            default_speaker: None,
-        };
+        let mut apps = list("source-outputs")
+            .map(|o| apps(&o, &list("sink-inputs").unwrap_or_default(), &sources, &sinks));
         // A device set by hand is the one to use, whatever the call uses.
-        for app in d.apps.iter_mut().flatten() {
-            app.mic = app.mic.take().filter(|_| mic.is_none());
-            app.speaker = app.speaker.take().filter(|_| monitor.is_none());
+        for app in apps.iter_mut().flatten() {
+            if mic.is_some() { app.mic = None; }
+            if monitor.is_some() { app.speaker = None; }
         }
         let find = |id: String, all: &[Value]| all.iter().find(|x| x["name"] == id.as_str()).map(device);
-        d.default_mic = mic.or_else(|| pactl(&["get-default-source"])).and_then(|id| find(id, &sources));
-        d.default_speaker = monitor.map(|m| m.trim_end_matches(".monitor").to_string())
-            .or_else(|| pactl(&["get-default-sink"])).and_then(|id| find(id, &sinks));
-        d
+        Devices {
+            apps,
+            mics: sources.iter().filter(|s| !is_monitor(s)).map(device).collect(),
+            speakers: sinks.iter().map(device).collect(),
+            default_mic: mic.or_else(|| pactl(&["get-default-source"])).and_then(|id| find(id, &sources)),
+            default_speaker: monitor.map(|m| m.trim_end_matches(".monitor").to_string())
+                .or_else(|| pactl(&["get-default-sink"])).and_then(|id| find(id, &sinks)),
+        }
     }
 
     fn device(d: &Value) -> Device {
