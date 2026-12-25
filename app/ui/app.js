@@ -16,7 +16,8 @@ function describe(s) {
   let what = "Room (mic only)";
   if (s.mode === "call") what = "Call";
   else if (s.mode === "auto") what = s.in_call ? `On a call (${s.call_app})` : "Room — no call detected";
-  return ["Recording", `${what}${by}`];
+  const mic = s.mic ? ` · ${s.mic}` : "";
+  return ["Recording", `${what}${mic}${by}`];
 }
 
 function clock(secs) {

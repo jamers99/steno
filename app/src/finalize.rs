@@ -8,11 +8,15 @@
 //! which can put right what the live labels, decided on the spot, got wrong. The result goes
 //! to `transcript.final.jsonl`; the live transcript is kept as it was.
 //!
+//! On a call, the mic may hear the far side from the speakers. What it heard of them is
+//! dropped (echo.rs), as the call's own audio has it too.
+//!
 //! The words are transcribed on the transcription thread between live utterances, so a
 //! meeting that starts meanwhile doesn't wait for them. Speakers are worked out on a thread
 //! of their own (on a few CPU cores), as that takes minutes at a time. `STENO_FINAL_PASS=off` turns it off.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use crossbeam_channel::bounded;
 use parking_lot::Mutex;
@@ -20,6 +24,7 @@ use serde_json::json;
 
 use crate::archive;
 use crate::diarize::{self, Span};
+use crate::echo;
 use crate::engine::{self, Engine, Models, Progress};
 use crate::speakers::{self, Tracker};
 use crate::speech;
@@ -28,6 +33,9 @@ use crate::store::{self, Line};
 const MAX_SEGMENT_SECS: f64 = 30.0;
 /// How often to start the pass again if it's cut short, in case it's what stops Steno.
 const MAX_TRIES: u64 = 3;
+/// How long to wait before starting it again. A computer that's still starting has better
+/// things to do, and one that keeps restarting shouldn't use up the tries.
+const WAIT_TO_RETRY: Duration = Duration::from_secs(120);
 const IN_FLIGHT: usize = 6;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
@@ -36,7 +44,7 @@ pub fn enabled() -> bool {
     store::env_on("FINAL_PASS")
 }
 
-/// Whether Steno stopped (or the computer did) before the pass finished.
+/// Whether the pass still has to run, or was running when Steno (or the computer) stopped.
 pub fn was_cut_short(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
     meta.get("final").is_some_and(|f| f["status"] == "queued")
 }
@@ -44,17 +52,25 @@ pub fn was_cut_short(meta: &serde_json::Map<String, serde_json::Value>) -> bool 
 /// Starts the pass for a meeting in the background (one meeting at a time).
 pub fn queue(engine: &Arc<Engine>, id: &str) {
     let meta = store::get_meta(id);
-    let tries = if was_cut_short(&meta) { meta["final"]["tries"].as_u64().unwrap_or(1) } else { 0 };
+    let again = was_cut_short(&meta);
+    let tries = if again { meta["final"]["tries"].as_u64().unwrap_or(1) } else { 0 };
     if !enabled() || archive::sources(id).is_empty() || store::lines_as_heard(id).is_empty() || tries >= MAX_TRIES {
         if tries > 0 {
             store::update_meta(id, json!({ "final": { "status": "failed", "error": "it was cut short" } }));
         }
         return;
     }
-    store::update_meta(id, json!({ "final": { "status": "queued", "tries": tries + 1 } }));
+    store::update_meta(id, json!({ "final": { "status": "queued", "tries": tries } }));
     let (e, id) = (engine.clone(), id.to_string());
     std::thread::spawn(move || {
+        if again {
+            std::thread::sleep(WAIT_TO_RETRY);
+        }
         let _one = ONE_AT_A_TIME.lock();
+        if !was_cut_short(&store::get_meta(&id)) {
+            return; // the meeting was continued meanwhile
+        }
+        store::update_meta(&id, json!({ "final": { "status": "queued", "tries": tries + 1 } }));
         *e.finalizing.lock() = Some(Progress { meeting: id.clone(), progress: 0.0 });
         e.emit(engine::Event::State);
         let started = std::time::Instant::now();
@@ -83,19 +99,20 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
     let meta = store::get_meta(id);
     let started = engine::started_at(&meta);
     let vocab = speech::vocabulary_prompt(&store::meta_str(&meta, "vocabulary"));
-    let live = store::read_lines(id);
-    let sources: Vec<(String, String)> = archive::sources(id).into_iter()
+    let live = store::lines_by_person(id);
+    let mut sources: Vec<(String, String)> = archive::sources(id).into_iter()
         .filter_map(|s| engine::label_in(&s, &meta, &live).map(|l| (s, l)))
         .collect();
-    // Each source is heard once for who's speaking (unless that's known) and once for the words.
-    let total: f64 = sources.iter()
-        .map(|(s, l)| archive::duration(id, s) * if speakers::wanted(l) { 2.0 } else { 1.0 })
-        .sum::<f64>().max(1.0);
+    // The far side of a call first, to know what the mic may have heard of it.
+    sources.sort_by_key(|(_, label)| label != "remote");
+    // Each source is heard once for who's speaking and once for the words.
+    let passes = if speakers::enabled() { 2.0 } else { 1.0 };
+    let total = (sources.iter().map(|(s, _)| archive::duration(id, s)).sum::<f64>() * passes).max(1.0);
     let mut done_secs = 0.0;
     let mut out: Vec<Line> = vec![];
 
     for (source, label) in &sources {
-        let spans = speakers::wanted(label).then(|| {
+        let spans = speakers::enabled().then(|| {
             let progress = |secs: f64| set_progress(engine, id, (done_secs + secs) / total);
             who_spoke(id, source, label, &live, &progress)
         });
@@ -130,6 +147,11 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
                 w.speaker = talking.clone();
             }
         }
+        if label == "me" {
+            let heard = out.split_off(first);
+            let kept = echo::drop(heard, &out, &speakers::also_remote(&Tracker::load(id).clusters));
+            out.extend(kept);
+        }
     }
 
     let mut lines = if speakers::enabled() { join_words(out) } else { out };
@@ -147,7 +169,7 @@ fn run(engine: &Arc<Engine>, id: &str) -> anyhow::Result<usize> {
 /// Who spoke when in a source: from the whole recording, or if that fails, as it was live.
 fn who_spoke(id: &str, source: &str, label: &str, live: &[Line], progress: &dyn Fn(f64)) -> Vec<Span> {
     let started = std::time::Instant::now();
-    let live: Vec<&Line> = live.iter().filter(|l| l.src == label && l.speaker.is_some()).collect();
+    let live: Vec<&Line> = live.iter().filter(|l| l.same_side(label) && l.speaker.is_some()).collect();
     let mut tracker = Tracker::load(id);
     let taken = tracker.clusters.iter().map(|c| c.key.clone()).collect();
     match diarize::whole_meeting(id, source, label, &live, taken, progress) {

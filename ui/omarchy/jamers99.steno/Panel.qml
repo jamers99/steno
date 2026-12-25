@@ -312,6 +312,15 @@ BarWidget {
         }
       }
 
+      // The mic being recorded (on a call, the one the call uses).
+      Label {
+        width: parent.width
+        visible: root.phase === "recording" && !!root.svc.mic
+        color: root.dimText
+        font.pixelSize: Style.font.caption
+        text: visible ? "\u{F036C} " + Model.clip(root.svc.mic, 60) : "" // md-microphone
+      }
+
       // Model, recovery and after-meeting progress, and errors.
       Label {
         width: parent.width

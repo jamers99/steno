@@ -27,8 +27,9 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::archive::{self, AudioWriter};
-use crate::audio::{self, Kind, RATE};
+use crate::audio::{self, Device, Devices, Kind, RATE};
 use crate::diarize::{self, Diarizer, Span};
+use crate::echo;
 use crate::finalize;
 use crate::speakers::{self, Tracker};
 use crate::speech::{self, FRAME, FRAME_SEC, Segmenter, Transcriber};
@@ -119,9 +120,10 @@ impl Snapshot {
     }
 }
 
-/// Where a source's audio comes from: a device, or (tests) a WAV file with its own label.
+/// Where a source's audio comes from: a device (its id, or None for the default one), or
+/// (tests) a WAV file with its own label.
 enum Input {
-    Device(Kind),
+    Device(Kind, Option<String>),
     File(String, String),
 }
 
@@ -129,14 +131,16 @@ impl Input {
     /// The name its audio is saved under.
     fn name(&self) -> String {
         match self {
-            Input::Device(Kind::Mic) => "mic".into(),
-            Input::Device(_) => "monitor".into(),
+            Input::Device(Kind::Mic, _) => "mic".into(),
+            Input::Device(..) => "monitor".into(),
             Input::File(label, _) => label.clone(),
         }
     }
 }
 
 struct SourceHandle {
+    /// The device it records, if it isn't a test file.
+    device: Option<(Kind, Option<String>)>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -152,6 +156,9 @@ struct Meeting {
     muted: bool,
     in_call: bool,
     call_app: Option<String>,
+    /// The devices to record: the ones the call uses, or None for the default.
+    call_mic: Option<String>,
+    call_speaker: Option<String>,
     mic: Option<String>,
     stats: Stats,
     lines: usize,
@@ -164,7 +171,12 @@ struct Meeting {
 impl Meeting {
     /// Seconds since the meeting started (wall clock, so a resumed meeting's times stay right).
     fn elapsed(&self) -> f64 {
-        (Local::now() - self.started).num_milliseconds().max(0) as f64 / 1000.0
+        elapsed(self.started)
+    }
+
+    /// The device to record, or None for the default one.
+    fn device(&self, kind: Kind) -> &Option<String> {
+        if kind == Kind::Mic { &self.call_mic } else { &self.call_speaker }
     }
 }
 
@@ -233,6 +245,10 @@ pub struct Engine {
 
 pub fn clock_at(started: DateTime<Local>, offset: f64) -> String {
     (started + chrono::Duration::milliseconds((offset * 1000.0) as i64)).format("%H:%M:%S").to_string()
+}
+
+fn elapsed(started: DateTime<Local>) -> f64 {
+    (Local::now() - started).num_milliseconds().max(0) as f64 / 1000.0
 }
 
 pub fn round1(x: f64) -> f64 {
@@ -419,6 +435,8 @@ impl Engine {
                 muted: false,
                 in_call: mode == Mode::Call,
                 call_app: None,
+                call_mic: None,
+                call_speaker: None,
                 mic: None,
                 stats: Stats::default(),
                 lines: store::lines_as_heard(&id).len(),
@@ -428,11 +446,11 @@ impl Engine {
                 stop: Arc::new(AtomicBool::new(false)),
             };
             if test_inputs.is_empty() {
-                update_devices(&mut m, audio::mic_users(), audio::mic_name());
+                update_devices(&mut m, &audio::devices());
                 m.sources = self.open_sources(&m);
             } else {
                 for (label, path) in test_inputs {
-                    m.sources.push(self.spawn_source(Input::File(label.clone(), path.clone()), m.elapsed(), &m.id));
+                    m.sources.push(self.spawn_source(Input::File(label.clone(), path.clone()), &m, None));
                 }
             }
             if test_inputs.is_empty() {
@@ -452,7 +470,7 @@ impl Engine {
 
     fn open_sources(self: &Arc<Self>, m: &Meeting) -> Vec<SourceHandle> {
         let kinds: &[Kind] = if m.mode == Mode::Room { &[Kind::Mic] } else { &[Kind::Mic, Kind::Monitor] };
-        kinds.iter().map(|&k| self.spawn_source(Input::Device(k), m.elapsed(), &m.id)).collect()
+        kinds.iter().map(|&k| self.spawn_source(Input::Device(k, m.device(k).clone()), m, None)).collect()
     }
 
     /// Mute stops capture entirely (the mic is released); unmute starts it again.
@@ -586,7 +604,7 @@ impl Engine {
         for source in archive::sources(id) {
             let Some(label) = label_in(&source, &meta, &lines) else { continue };
             // Where live transcription of this source got to.
-            let done = lines.iter().filter(|l| l.src == label).filter_map(|l| l.end).fold(0.0, f64::max);
+            let done = lines.iter().filter(|l| l.same_side(&label)).filter_map(|l| l.end).fold(0.0, f64::max);
             last_end = last_end.max(archive::duration(id, &source));
             let mut segments = vec![];
             archive::utterances(id, &source, done, MAX_SEGMENT_SECS, |o, a| {
@@ -600,7 +618,7 @@ impl Engine {
                 self.run_task(Box::new(move |e: &Engine, models: &mut Models| {
                     let mut tr = tracker.lock();
                     let lines = e.transcribe_segment(models, started, &label, offset, &audio, &prompt,
-                                                     speakers::wanted(&label).then_some(&mut *tr));
+                                                     speakers::enabled().then_some(&mut *tr));
                     let lines = lines.unwrap_or_default();
                     for l in &lines {
                         store::append_line(&id, l);
@@ -621,13 +639,20 @@ impl Engine {
 
     // --- sources
 
-    fn spawn_source(self: &Arc<Self>, input: Input, base_offset: f64, meeting: &str) -> SourceHandle {
+    /// Starts recording a source. If it takes over from an `old` one, that's let go first, so
+    /// it's never recorded from two devices at once.
+    fn spawn_source(self: &Arc<Self>, input: Input, m: &Meeting, old: Option<SourceHandle>) -> SourceHandle {
         let stop = Arc::new(AtomicBool::new(false));
-        let (e, s, mid) = (self.clone(), stop.clone(), meeting.to_string());
+        let (e, s, mid, started) = (self.clone(), stop.clone(), m.id.clone(), m.started);
+        let device = match &input {
+            Input::Device(kind, id) => Some((*kind, id.clone())),
+            Input::File(..) => None,
+        };
         let thread = std::thread::Builder::new()
             .name(format!("src-{}", input.name()))
             .spawn(move || {
-                if let Err(err) = e.run_source(&input, base_offset, &mid, &s) {
+                stop_sources(old.into_iter().collect());
+                if let Err(err) = e.run_source(&input, elapsed(started), &mid, &s) {
                     if !s.load(Ordering::SeqCst) {
                         log::error!("capture failed: {err:#}");
                         if let Some(m) = e.meeting.lock().as_mut().filter(|m| m.id == mid) {
@@ -641,7 +666,7 @@ impl Engine {
                 }
             })
             .unwrap();
-        SourceHandle { stop, thread: Some(thread) }
+        SourceHandle { device, stop, thread: Some(thread) }
     }
 
     fn run_source(&self, input: &Input, base_offset: f64, meeting: &str, stop: &AtomicBool) -> Result<()> {
@@ -668,8 +693,8 @@ impl Engine {
                     Ok(true)
                 })
             }
-            Input::Device(kind) => {
-                let mut cap = audio::open_capture(*kind)?;
+            Input::Device(kind, device) => {
+                let mut cap = audio::open_capture(*kind, device.as_deref())?;
                 Box::new(move |out: &mut [f32]| cap.read(out))
             }
         };
@@ -714,8 +739,8 @@ impl Engine {
 
     // --- call detection
 
-    /// Keeps up with calls starting and ending, and with the mic being changed.
-    fn watch_devices(&self, meeting: String, stop: Arc<AtomicBool>) {
+    /// Keeps up with calls starting and ending, and with the devices they use.
+    fn watch_devices(self: &Arc<Self>, meeting: String, stop: Arc<AtomicBool>) {
         loop {
             for _ in 0..(CALL_POLL.as_millis() / 100) {
                 if stop.load(Ordering::SeqCst) {
@@ -723,19 +748,35 @@ impl Engine {
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            let (apps, mic) = (audio::mic_users(), audio::mic_name());
+            let now = audio::devices();
             let changed = {
                 let mut slot = self.meeting.lock();
                 let Some(m) = slot.as_mut().filter(|m| m.id == meeting) else { return };
-                let changed = update_devices(m, apps, mic);
+                let changed = update_devices(m, &now);
                 if changed {
                     self.save_meta(m, serde_json::Value::Null);
                 }
+                self.switch_devices(m, &now);
                 changed
             };
             if changed {
                 self.emit(Event::State);
             }
+        }
+    }
+
+    /// Moves the recording to the devices the call uses now.
+    fn switch_devices(self: &Arc<Self>, m: &mut Meeting, now: &Devices) {
+        for i in 0..m.sources.len() {
+            let Some((kind, recorded)) = &m.sources[i].device else { continue };
+            let (kind, wanted) = (*kind, m.device(*kind).clone());
+            let default = now.default(kind).map(|d| &d.id);
+            if recorded.as_ref().or(default) == wanted.as_ref().or(default) {
+                continue;
+            }
+            log::info!("recording {} now", wanted.as_deref().unwrap_or("the default device"));
+            let old = m.sources.remove(i);
+            m.sources.insert(i, self.spawn_source(Input::Device(kind, wanted), m, Some(old)));
         }
     }
 
@@ -880,7 +921,7 @@ impl Engine {
     }
 
     fn process(&self, models: &mut Models, job: Job) {
-        let speaker_id = speakers::wanted(&job.label);
+        let speaker_id = speakers::enabled();
         // Who's speaking is worked out outside the meeting lock, on a copy of the speakers
         // heard so far (a few small vectors).
         let (prompt, mut tracker) = {
@@ -928,7 +969,7 @@ impl Engine {
             if job.label == "remote" {
                 m.recent_remote.retain(|(o, _)| job.offset - o < 30.0);
                 m.recent_remote.push((job.offset, text.clone()));
-            } else if job.label == "me" && is_echo(&m.recent_remote, job.offset, &text) {
+            } else if job.label == "me" && echo::is_echo(&m.recent_remote, job.offset, &text) {
                 lines.clear();
             }
             if !lines.is_empty() {
@@ -958,38 +999,31 @@ fn stop_sources(sources: Vec<SourceHandle>) {
     }
 }
 
-/// Updates the mic being recorded and, in `auto` mode, whether this is a call (`apps`: what
-/// else is using the mic). True if either changed.
-fn update_devices(m: &mut Meeting, apps: Option<Vec<String>>, mic: Option<String>) -> bool {
-    let mut changed = mic != m.mic;
-    m.mic = mic;
+/// Updates the devices to record and, in `auto` mode, whether this is a call. True if what
+/// the user sees changed.
+fn update_devices(m: &mut Meeting, now: &Devices) -> bool {
+    let before = (m.in_call, m.call_app.clone(), m.mic.clone());
+    // If several apps use the mic, the call is the one that's also playing something.
+    let app = now.apps.iter().flatten().min_by_key(|a| (a.speaker.is_none(), Some(&a.name) != m.call_app.as_ref()));
     if m.mode == Mode::Auto {
-        let in_call = apps.as_ref().map(|a| !a.is_empty()).unwrap_or(true); // can't tell: behave like a call
-        let app = apps.and_then(|a| a.into_iter().next());
-        changed |= (in_call, &app) != (m.in_call, &m.call_app);
-        m.in_call = in_call;
-        m.call_app = app;
+        m.in_call = now.apps.as_ref().is_none_or(|a| !a.is_empty()); // can't tell: behave like a call
+        m.call_app = app.map(|a| a.name.clone());
     }
-    changed
+    if m.mode != Mode::Room {
+        m.call_mic = follow(app.and_then(|a| a.mic.as_ref()), m.call_mic.take(), &now.mics);
+        m.call_speaker = follow(app.and_then(|a| a.speaker.as_ref()), m.call_speaker.take(), &now.speakers);
+    }
+    m.mic = match &m.call_mic {
+        Some(id) => now.mics.iter().find(|d| d.id == *id),
+        None => now.default(Kind::Mic),
+    }.map(|d| d.name.clone());
+    (m.in_call, m.call_app.clone(), m.mic.clone()) != before
 }
 
-/// On speakers, the mic re-hears the remote side. Spot those copies.
-fn is_echo(recent_remote: &[(f64, String)], offset: f64, text: &str) -> bool {
-    let words = |s: &str| -> Vec<String> {
-        s.split_whitespace().map(|w| w.trim_matches(|c: char| ".,!?".contains(c)).to_lowercase()).collect()
-    };
-    let w = words(text);
-    if w.len() < 4 {
-        return false; // too short to tell an echo from agreement ("sounds good")
-    }
-    recent_remote.iter().any(|(o, rt)| {
-        if (o - offset).abs() > 6.0 {
-            return false;
-        }
-        let r = words(rt);
-        let common = w.iter().filter(|x| r.contains(x)).count();
-        2.0 * common as f64 / (w.len() + r.len()) as f64 > 0.75
-    })
+/// The device to record: the one the call uses. After the call, or while the app isn't using
+/// one, still that one as long as it's there: people often keep talking when they've hung up.
+fn follow(used: Option<&Device>, before: Option<String>, all: &[Device]) -> Option<String> {
+    used.map(|d| d.id.clone()).or_else(|| before.filter(|id| all.iter().any(|d| d.id == *id)))
 }
 
 #[cfg(test)]

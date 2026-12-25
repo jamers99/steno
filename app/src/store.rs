@@ -61,6 +61,12 @@ impl Line {
     pub fn is_mark(&self) -> bool {
         self.src == "mark"
     }
+
+    /// Whether it was heard on the same side of a call as audio labelled `src`. ("room" and
+    /// "me" are both the mic: before or after a call, and during one.)
+    pub fn same_side(&self, src: &str) -> bool {
+        !self.is_mark() && (self.src == "remote") == (src == "remote")
+    }
 }
 
 pub fn data_dir() -> PathBuf {
@@ -194,16 +200,46 @@ fn read_jsonl(path: &Path) -> Vec<Line> {
     out
 }
 
-/// The live transcript, with labels that turned out to be the same person shown as one.
+/// The live transcript as shown: see `by_person` and `just_me`.
 pub fn read_lines(id: &str) -> Vec<Line> {
-    let mut lines = lines_as_heard(id);
-    let shown = crate::speakers::shown_as(id);
-    for who in lines.iter_mut().filter_map(|l| l.speaker.as_mut()) {
-        if let Some(s) = shown.get(who) {
-            *who = s.clone();
-        }
+    just_me(lines_by_person(id), &speaker_names(id))
+}
+
+/// If only one person used the mic on a call, that's "Me": takes their label off. (Someone
+/// the user gave a name keeps it.)
+fn just_me(mut lines: Vec<Line>, names: &Names) -> Vec<Line> {
+    let mut people: Vec<&str> = lines.iter().filter(|l| l.same_side("me"))
+        .filter_map(|l| l.speaker.as_deref()).filter(|s| *s != "?").collect();
+    people.sort();
+    people.dedup();
+    if people.len() <= 1 && !people.iter().any(|p| names.contains_key(*p)) {
+        lines.iter_mut().filter(|l| l.src == "me").for_each(|l| l.speaker = None);
     }
     lines
+}
+
+/// The live transcript, see `by_person`.
+pub fn lines_by_person(id: &str) -> Vec<Line> {
+    by_person(id, lines_as_heard(id)).into_iter().map(|(_, l)| l).collect()
+}
+
+/// Lines of the live transcript, with labels that turned out to be the same person made one,
+/// and without what the mic heard of the far side of the call. With each line's index in the
+/// transcript as it was written.
+fn by_person(id: &str, lines: Vec<Line>) -> Vec<(usize, Line)> {
+    let mut people = crate::speakers::Tracker::load(id).clusters;
+    let (remote, also_remote) = (crate::echo::Remote::new(&lines), crate::speakers::also_remote(&people));
+    people.retain(|p| !also_remote.contains(&p.key));
+    let shown = crate::speakers::shown_as(people, &speaker_names(id));
+    lines.into_iter().enumerate()
+        .filter(|(_, l)| !remote.is_heard_in(l, &also_remote))
+        .map(|(i, mut l)| {
+            if let Some(s) = l.speaker.as_ref().and_then(|who| shown.get(who)) {
+                l.speaker = Some(s.clone());
+            }
+            (i, l)
+        })
+        .collect()
 }
 
 /// The live transcript, as it was written during the meeting.
@@ -221,7 +257,7 @@ pub fn best_lines(id: &str) -> (Vec<Line>, bool) {
     if get_meta(id).get("final").and_then(|f| f["status"].as_str()) == Some("done") {
         let lines = read_jsonl(&final_path(id));
         if !lines.is_empty() {
-            return (lines, true);
+            return (just_me(lines, &speaker_names(id)), true);
         }
     }
     (read_lines(id), false)
@@ -317,12 +353,14 @@ pub fn take_new_lines(id: &str, reader: &str) -> Vec<Line> {
     let _ = fs::create_dir_all(&dir);
     let cursor = dir.join(format!("{}.json", if safe.is_empty() { "default" } else { &safe }));
     let seen = read_json(&cursor).and_then(|v| v["line"].as_u64()).unwrap_or(0) as usize;
-    let lines = read_lines(id);
+    let lines = lines_as_heard(id);
     if lines.len() <= seen {
         return vec![];
     }
     let _ = write_json(&cursor, &json!({ "line": lines.len() }));
-    lines[seen..].to_vec()
+    let (at, lines): (Vec<usize>, Vec<Line>) = by_person(id, lines).into_iter().unzip();
+    let first_new = at.partition_point(|i| *i < seen);
+    just_me(lines, &speaker_names(id)).split_off(first_new)
 }
 
 // ---------- paging ----------
@@ -392,6 +430,21 @@ mod tests {
     fn ln(offset: f64, src: &str, speaker: Option<&str>, text: &str) -> Line {
         Line { offset, end: Some(offset + 1.0), clock: format!("{offset}"), src: src.into(),
                speaker: speaker.map(String::from), text: text.into() }
+    }
+
+    #[test]
+    fn one_person_on_the_mic_is_me() {
+        let who = |lines: &[Line], names: &[(&str, &str)]| -> Vec<String> {
+            let names: Names = names.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect();
+            just_me(lines.to_vec(), &names).iter().map(|l| speaker_of(l, &names)).collect()
+        };
+        let mut lines = vec![ln(0.0, "me", Some("S1"), "a"), ln(1.0, "remote", Some("Remote S1"), "b"),
+                             ln(2.0, "me", Some("?"), "c"), ln(3.0, "remote", Some("Remote S2"), "d")];
+        assert_eq!(who(&lines, &[]), ["Me", "Remote S1", "Me", "Remote S2"]);
+        assert_eq!(who(&lines, &[("S1", "Beth")]), ["Beth", "Remote S1", "?", "Remote S2"]);
+        // Someone else in the room, on the call or before it.
+        lines.push(ln(4.0, "room", Some("S2"), "e"));
+        assert_eq!(who(&lines, &[]), ["S1", "Remote S1", "?", "Remote S2", "S2"]);
     }
 
     #[test]

@@ -24,38 +24,61 @@ pub trait Capture: Send {
     fn read(&mut self, out: &mut [f32]) -> Result<bool>;
 }
 
-pub fn open_capture(kind: Kind) -> Result<Box<dyn Capture>> {
+/// Starts recording a device (its id), or with None the default one, which `STENO_MIC` and
+/// `STENO_MONITOR` can set.
+pub fn open_capture(kind: Kind, device: Option<&str>) -> Result<Box<dyn Capture>> {
     #[cfg(windows)]
     {
-        Ok(Box::new(windows_audio::WasapiCapture::open(kind)?))
+        Ok(Box::new(windows_audio::WasapiCapture::open(kind, device)?))
     }
     #[cfg(not(windows))]
     {
-        Ok(Box::new(linux::PipeWireCapture::open(kind)?))
+        Ok(Box::new(linux::PipeWireCapture::open(kind, device)?))
     }
 }
 
-/// Other apps currently recording from the mic, or None if we can't tell.
-pub fn mic_users() -> Option<Vec<String>> {
-    #[cfg(windows)]
-    {
-        windows_audio::mic_users()
-    }
-    #[cfg(not(windows))]
-    {
-        linux::mic_users()
+/// A mic or a speaker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    pub id: String,
+    /// What people call it.
+    pub name: String,
+}
+
+/// An app that's using the mic, so likely a call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct App {
+    pub name: String,
+    /// The mic and the speaker it uses, if we can tell and may follow it there.
+    pub mic: Option<Device>,
+    pub speaker: Option<Device>,
+}
+
+/// The computer's audio at this moment.
+#[derive(Debug, Clone, Default)]
+pub struct Devices {
+    /// Other apps using a mic, or None if we can't tell.
+    pub apps: Option<Vec<App>>,
+    pub mics: Vec<Device>,
+    pub speakers: Vec<Device>,
+    pub default_mic: Option<Device>,
+    pub default_speaker: Option<Device>,
+}
+
+impl Devices {
+    pub fn default(&self, kind: Kind) -> Option<&Device> {
+        if kind == Kind::Mic { self.default_mic.as_ref() } else { self.default_speaker.as_ref() }
     }
 }
 
-/// The mic being recorded, as the system names it, or None if we can't tell.
-pub fn mic_name() -> Option<String> {
+pub fn devices() -> Devices {
     #[cfg(windows)]
     {
-        windows_audio::mic_name()
+        windows_audio::devices()
     }
     #[cfg(not(windows))]
     {
-        linux::mic_name()
+        linux::devices()
     }
 }
 
@@ -67,6 +90,8 @@ mod linux {
     use std::io::Read;
     use std::process::{Child, ChildStdout, Command, Stdio};
 
+    use serde_json::Value;
+
     /// Our own capture processes, which hold the mic but aren't a call.
     const OWN_CAPTURE: &[&str] = &["parec", "pacat", "pw-record", "pw-cat", "pw-loopback", "steno"];
 
@@ -76,13 +101,14 @@ mod linux {
             .unwrap_or(false)
     }
 
-    fn command(kind: Kind) -> Result<Command> {
-        let mic = crate::store::env("MIC");
-        let monitor = crate::store::env("MONITOR");
+    fn command(kind: Kind, device: Option<&str>) -> Result<Command> {
+        let chosen = |var: &str| device.map(String::from).or_else(|| crate::store::env(var));
+        let mic = chosen("MIC");
         if which("parec") {
             let device = match kind {
                 Kind::Mic => mic.unwrap_or_else(|| "@DEFAULT_SOURCE@".into()),
-                Kind::Monitor => monitor.unwrap_or_else(|| "@DEFAULT_MONITOR@".into()),
+                Kind::Monitor => device.map(|d| format!("{d}.monitor")).or_else(|| crate::store::env("MONITOR"))
+                    .unwrap_or_else(|| "@DEFAULT_MONITOR@".into()),
             };
             let mut c = Command::new("parec");
             c.args([format!("--device={device}"), "--format=s16le".into(), format!("--rate={RATE}"),
@@ -99,7 +125,7 @@ mod linux {
                     }
                 }
                 Kind::Monitor => {
-                    if let Some(m) = monitor {
+                    if let Some(m) = chosen("MONITOR") {
                         c.args(["--target", &m]);
                     }
                     c.args(["-P", "{ stream.capture.sink=true }"]);
@@ -118,8 +144,8 @@ mod linux {
     }
 
     impl PipeWireCapture {
-        pub fn open(kind: Kind) -> Result<Self> {
-            let mut child = command(kind)?.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+        pub fn open(kind: Kind, device: Option<&str>) -> Result<Self> {
+            let mut child = command(kind, device)?.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
             let stdout = child.stdout.take().expect("piped stdout");
             Ok(Self { child, stdout, buf: vec![] })
         }
@@ -156,41 +182,101 @@ mod linux {
 
     fn pactl(args: &[&str]) -> Option<String> {
         let out = Command::new("pactl").args(args).output().ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+        out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end().to_string())
     }
 
-    pub fn mic_name() -> Option<String> {
-        let source = crate::store::env("MIC").or_else(|| pactl(&["get-default-source"]))?;
-        let list: serde_json::Value = serde_json::from_str(&pactl(&["-f", "json", "list", "sources"])?).ok()?;
-        let found = list.as_array()?.iter().find(|s| s["name"] == source.as_str())?;
-        Some(found["description"].as_str().unwrap_or(&source).to_string())
+    fn list(what: &str) -> Option<Vec<Value>> {
+        serde_json::from_str(&pactl(&["-f", "json", "list", what])?).ok()
     }
 
-    pub fn mic_users() -> Option<Vec<String>> {
-        let text = pactl(&["list", "source-outputs"])?;
-        let prop = regex::Regex::new(r#"(?m)^\s*([\w.]+) = "(.*)"$"#).unwrap();
-        let monitor = regex::Regex::new(r"(?m)^\s*Source: .*\.monitor$").unwrap();
-        let mut apps = vec![];
-        for block in text.split("Source Output #").skip(1) {
-            let mut binary = String::new();
-            let mut name = String::new();
-            for c in prop.captures_iter(block) {
-                match &c[1] {
-                    "application.process.binary" => binary = c[2].to_string(),
-                    "application.name" => name = c[2].to_string(),
-                    _ => {}
-                }
-            }
+    pub fn devices() -> Devices {
+        let (sources, sinks) = (list("sources").unwrap_or_default(), list("sinks").unwrap_or_default());
+        let (mic, monitor) = (crate::store::env("MIC"), crate::store::env("MONITOR"));
+        let mut apps = list("source-outputs")
+            .map(|o| apps(&o, &list("sink-inputs").unwrap_or_default(), &sources, &sinks));
+        // A device set by hand is the one to use, whatever the call uses.
+        for app in apps.iter_mut().flatten() {
+            if mic.is_some() { app.mic = None; }
+            if monitor.is_some() { app.speaker = None; }
+        }
+        let find = |id: String, all: &[Value]| all.iter().find(|x| x["name"] == id.as_str()).map(device);
+        Devices {
+            apps,
+            mics: sources.iter().filter(|s| !is_monitor(s)).map(device).collect(),
+            speakers: sinks.iter().map(device).collect(),
+            default_mic: mic.or_else(|| pactl(&["get-default-source"])).and_then(|id| find(id, &sources)),
+            default_speaker: monitor.map(|m| m.trim_end_matches(".monitor").to_string())
+                .or_else(|| pactl(&["get-default-sink"])).and_then(|id| find(id, &sinks)),
+        }
+    }
+
+    fn device(d: &Value) -> Device {
+        let id = d["name"].as_str().unwrap_or_default();
+        Device { id: id.into(), name: d["description"].as_str().unwrap_or(id).into() }
+    }
+
+    /// Whether a source is what a speaker plays rather than a mic.
+    fn is_monitor(source: &Value) -> bool {
+        source["name"].as_str().is_some_and(|n| n.ends_with(".monitor"))
+    }
+
+    /// The apps recording from a mic, given what `pactl` lists.
+    fn apps(outputs: &[Value], inputs: &[Value], sources: &[Value], sinks: &[Value]) -> Vec<App> {
+        let prop = |stream: &Value, key: &str| stream["properties"][key].as_str().unwrap_or_default().to_string();
+        let find = |all: &[Value], index: &Value| all.iter().find(|d| !index.is_null() && d["index"] == *index).cloned();
+        let mut apps: Vec<App> = vec![];
+        for o in outputs {
+            let (name, binary) = (prop(o, "application.name"), prop(o, "application.process.binary"));
             if OWN_CAPTURE.contains(&binary.as_str()) || OWN_CAPTURE.contains(&name.as_str()) {
                 continue;
             }
-            // The monitor of a sink isn't a mic; e.g. screen recorders.
-            if monitor.is_match(block) {
+            let source = find(sources, &o["source"]);
+            // What a speaker plays isn't a mic; e.g. screen recorders.
+            if source.as_ref().is_some_and(is_monitor) {
                 continue;
             }
-            apps.push(if !name.is_empty() { name } else if !binary.is_empty() { binary } else { "unknown app".into() });
+            // Where the same app is playing. If that's several places, one that isn't paused.
+            let playing = |key: &str| {
+                let id = prop(o, key);
+                inputs.iter().filter(|i| !id.is_empty() && prop(i, key) == id).min_by_key(|i| i["corked"] == true)
+            };
+            let sink = playing("application.process.id").or_else(|| playing("application.process.binary"))
+                .and_then(|i| find(sinks, &i["sink"]));
+            let app = App {
+                name: [name, binary].into_iter().find(|n| !n.is_empty()).unwrap_or_else(|| "unknown app".into()),
+                mic: source.as_ref().map(device),
+                speaker: sink.as_ref().map(device),
+            };
+            if !apps.contains(&app) {
+                apps.push(app);
+            }
         }
-        Some(apps)
+        apps
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use serde_json::json;
+
+        #[test]
+        fn finds_the_devices_a_call_uses() {
+            let device = |index: u32, name: &str| json!({ "index": index, "name": name, "description": name.to_uppercase() });
+            let sources = [device(1, "laptop-mic"), device(2, "owl-mic"), device(3, "laptop.monitor")];
+            let sinks = [device(3, "laptop"), device(4, "owl")];
+            let stream = |on: &str, index: u32, app: &str, pid: &str, corked: bool| json!({
+                on: index, "corked": corked,
+                "properties": { "application.name": app, "application.process.binary": app, "application.process.id": pid },
+            });
+            let outputs = [stream("source", 1, "parec", "9", false), stream("source", 3, "recorder", "8", false),
+                           stream("source", 2, "teams", "7", false), stream("source", 1, "dictation", "6", false)];
+            let inputs = [stream("sink", 3, "music", "5", false), stream("sink", 3, "teams", "7", true),
+                          stream("sink", 4, "teams", "7", false)];
+            let got = apps(&outputs, &inputs, &sources, &sinks);
+            let d = |id: &str| Some(Device { id: id.into(), name: id.to_uppercase() });
+            assert_eq!(got, [App { name: "teams".into(), mic: d("owl-mic"), speaker: d("owl") },
+                             App { name: "dictation".into(), mic: d("laptop-mic"), speaker: None }]);
+        }
     }
 }
 
@@ -251,15 +337,16 @@ mod windows_audio {
     }
 
     impl WasapiCapture {
-        pub fn open(kind: Kind) -> Result<Self> {
+        pub fn open(kind: Kind, device: Option<&str>) -> Result<Self> {
+            let chosen = |var: &str| device.map(String::from).or_else(|| crate::store::env(var));
             let host = cpal::default_host();
             let device = match kind {
-                Kind::Mic => match crate::store::env("MIC") {
+                Kind::Mic => match chosen("MIC") {
                     Some(n) => find(host.input_devices()?, &n),
                     None => host.default_input_device(),
                 },
                 // Building an input stream on an output device gives WASAPI loopback.
-                Kind::Monitor => match crate::store::env("MONITOR") {
+                Kind::Monitor => match chosen("MONITOR") {
                     Some(n) => find(host.output_devices()?, &n),
                     None => host.default_output_device(),
                 },
@@ -318,7 +405,14 @@ mod windows_audio {
         }
     }
 
-    pub fn mic_name() -> Option<String> {
+    /// Windows doesn't say which devices an app uses, so there it's always the default ones.
+    pub fn devices() -> Devices {
+        let apps = mic_users()
+            .map(|names| names.into_iter().map(|name| App { name, mic: None, speaker: None }).collect());
+        Devices { apps, default_mic: mic_name().map(|n| Device { id: n.clone(), name: n }), ..Default::default() }
+    }
+
+    fn mic_name() -> Option<String> {
         crate::store::env("MIC").or_else(|| {
             let device = cpal::default_host().default_input_device()?;
             device.description().ok().map(|d| d.name().to_string())
@@ -326,7 +420,7 @@ mod windows_audio {
     }
 
     /// Apps Windows reports as using the mic right now (what drives its mic tray icon).
-    pub fn mic_users() -> Option<Vec<String>> {
+    fn mic_users() -> Option<Vec<String>> {
         use winreg::RegKey;
         use winreg::enums::HKEY_CURRENT_USER;
         let base = r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone";
