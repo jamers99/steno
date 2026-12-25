@@ -24,10 +24,11 @@ Start listening, then act as a quiet assistant who has heard everything said so 
 4. If the user says the recording was cut off and they want to pick it back up, pass
    `resume: true` instead of starting a new meeting.
 5. Call `start_meeting`. These tools come from Steno Live, a service on the user's computer.
-   If a call fails because nothing answers, it isn't running: run
-   `systemctl --user start steno` (Linux; `steno install` sets it up if that unit doesn't
-   exist) and try again. If the tools are missing entirely, ask the user to run `/mcp` and
-   reconnect `steno`. Don't try to record any other way.
+   If a call fails because nothing answers, it isn't running, and the user may have quit it
+   on purpose. Don't start it yourself: say that Steno Live isn't running, and to be sure
+   it's running on their machine (open Steno Live from the app launcher), then try again
+   when they say it is. If the tools are still missing after that, ask them to run `/mcp`
+   and reconnect `steno`. Don't try to record any other way.
 6. Reply in one or two short lines: that it's listening (and whether it detected a call),
    which mic it's using (the status says; the wrong one is the usual cause of a bad
    transcript), and that they can just type questions. The red dot in their bar shows it's recording;

@@ -33,6 +33,9 @@ tauri-plugin-single-instance = { version = "2.5.5", optional = true }
 tokio = { version = "1.54.1", features = ["full"] }
 whisper-rs = "0.16.0"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(windows)'.dependencies]
 cpal = "0.18.2"
 winreg = "0.56.0"

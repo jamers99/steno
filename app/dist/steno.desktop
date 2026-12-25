@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Steno Live
+GenericName=Meeting Transcription
+Comment=Start Steno Live, so meetings can be transcribed for Claude
+Exec=systemctl --user start steno
+Icon=steno
+Terminal=false
+Categories=AudioVideo;Audio;
+Keywords=meeting;transcript;transcription;notes;claude;

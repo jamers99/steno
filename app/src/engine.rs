@@ -549,7 +549,7 @@ impl Engine {
         for id in store::list_meeting_ids() {
             let meta = store::get_meta(&id);
             let status = store::meta_str(&meta, "status");
-            if status == "stopped" && finalize::was_cut_short(&meta) {
+            if status == "stopped" && (finalize::was_cut_short(&meta) || archive::uncompressed(&id)) {
                 self.after_meeting(&id);
             }
             if matches!(status.as_str(), "recording" | "recovering" | "interrupted") {

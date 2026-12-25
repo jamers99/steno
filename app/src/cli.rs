@@ -23,8 +23,8 @@ pub fn call(op: &str, args: &Value) -> Result<Value> {
     let resp = client().post(&url).header("X-Steno", "1").header("Content-Type", "application/json")
         .body(args.to_string()).send()
         .map_err(|e| if e.is_connect() {
-            anyhow::anyhow!("Steno Live isn't running. Start it with `systemctl --user start steno` \
-                             (or `steno install` to set it up), or run `steno serve`.")
+            anyhow::anyhow!("Steno Live isn't running. Open it from the app launcher or run \
+                             `systemctl --user start steno` (`steno install` sets it up).")
         } else {
             e.into()
         })?;
@@ -117,7 +117,7 @@ pub fn help(topic: Option<&str>) {
     }
     println!("Steno Live: real-time meeting transcription for Claude, on this computer.\n");
     println!("  steno serve              run the service (normally systemd does: see `steno install`)");
-    println!("  steno install            run the service at login and add the Omarchy bar widget");
+    println!("  steno install            run the service at login; add it to the app launcher and Omarchy bar");
     println!("  steno uninstall          undo `steno install` (meetings are kept)");
     #[cfg(feature = "gui")]
     println!("  steno gui                the window and tray app");
@@ -135,6 +135,9 @@ pub fn help(topic: Option<&str>) {
 // ---------------------------------------------------------------- install
 
 const UNIT: &str = include_str!("../dist/steno.service");
+/// Starts the service again after quitting it.
+const LAUNCHER: &str = include_str!("../dist/steno.desktop");
+const ICON: &[u8] = include_bytes!("../icons/128x128.png");
 const WIDGET_ID: &str = "jamers99.steno";
 const WIDGET_FILES: &[(&str, &str)] = &[
     ("manifest.json", include_str!("../../ui/omarchy/jamers99.steno/manifest.json")),
@@ -153,6 +156,14 @@ fn bin_link() -> PathBuf {
 
 fn unit_path() -> PathBuf {
     dirs::config_dir().unwrap_or_else(|| home().join(".config")).join("systemd/user/steno.service")
+}
+
+fn launcher_path() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| home().join(".local/share")).join("applications/steno.desktop")
+}
+
+fn icon_path() -> PathBuf {
+    dirs::data_dir().unwrap_or_else(|| home().join(".local/share")).join("icons/hicolor/128x128/apps/steno.png")
 }
 
 fn widget_dir() -> PathBuf {
@@ -187,23 +198,40 @@ fn stable_path(exe: PathBuf) -> PathBuf {
     if latest.canonicalize().is_ok_and(|l| l == dir) { latest.join(name) } else { exe }
 }
 
+/// Writes a file if it differs. True if it did.
+fn write_if_changed(path: &Path, content: &[u8]) -> Result<bool> {
+    if std::fs::read(path).is_ok_and(|old| old == content) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, content)?;
+    Ok(true)
+}
+
 /// Writes the bar widget's files where they differ. True if any changed.
 fn write_widget() -> Result<bool> {
     let mut changed = false;
     for (name, text) in WIDGET_FILES {
-        let path = widget_dir().join(name);
-        let text = text.replace("@VERSION@", crate::VERSION);
-        std::fs::create_dir_all(path.parent().unwrap())?;
-        if std::fs::read_to_string(&path).ok().as_ref() != Some(&text) {
-            std::fs::write(&path, text)?;
-            changed = true;
-        }
+        changed |= write_if_changed(&widget_dir().join(name), text.replace("@VERSION@", crate::VERSION).as_bytes())?;
     }
     Ok(changed)
 }
 
-/// At service start: bring an installed bar widget up to this version (after an upgrade).
-pub fn refresh_widget() {
+/// The app launcher's entry and its icon. True if either changed.
+fn write_launcher() -> Result<bool> {
+    // The icon first, so it's there when the launcher notices the entry.
+    Ok(write_if_changed(&icon_path(), ICON)? | write_if_changed(&launcher_path(), LAUNCHER.as_bytes())?)
+}
+
+/// At service start: bring what `steno install` set up to this version (after an upgrade).
+pub fn refresh_installed() {
+    if unit_path().exists() {
+        match write_launcher() {
+            Ok(true) => log::info!("updated the app launcher entry"),
+            Ok(false) => {}
+            Err(e) => log::warn!("can't update the app launcher entry: {e:#}"),
+        }
+    }
     if widget_dir().join("manifest.json").exists() {
         match write_widget() {
             Ok(true) => log::info!("updated the bar widget"),
@@ -234,6 +262,8 @@ pub fn install() -> Result<()> {
     sh("systemctl", &["--user", "enable", "steno"])?;
     sh("systemctl", &["--user", "restart", "steno"])?;
     println!("✓ service installed and started: {} (logs: journalctl --user -u steno)", unit_path().display());
+    write_launcher()?;
+    println!("✓ in the app launcher as Steno Live, to start it after quitting");
 
     if dirs::config_dir().is_some_and(|c| c.join("omarchy").is_dir()) {
         let was_installed = widget_dir().join("manifest.json").exists();
@@ -250,7 +280,7 @@ pub fn install() -> Result<()> {
             std::thread::sleep(std::time::Duration::from_millis(500));
         }
         if on_bar {
-            println!("✓ on the bar: click the pen for the transcript; middle-click mutes");
+            println!("✓ on the bar: click the pen for the transcript; middle-click mutes, right-click quits");
         } else {
             println!("  Put it on the bar with: omarchy plugin enable {WIDGET_ID} --section right");
         }
@@ -293,6 +323,11 @@ pub fn uninstall() -> Result<()> {
         std::fs::remove_file(unit_path())?;
         let _ = sh("systemctl", &["--user", "daemon-reload"]);
         println!("✓ removed the service");
+    }
+    if launcher_path().exists() {
+        std::fs::remove_file(launcher_path())?;
+        let _ = std::fs::remove_file(icon_path());
+        println!("✓ removed the app launcher entry");
     }
     if widget_dir().exists() {
         std::fs::remove_dir_all(widget_dir())?;
