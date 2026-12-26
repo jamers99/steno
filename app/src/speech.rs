@@ -77,16 +77,21 @@ pub fn ensure_model(file: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<P
 // ---------------------------------------------------------------- voice activity
 
 pub trait Vad: Send {
-    /// Probability that this frame contains speech.
-    fn speech_prob(&mut self, frame: &[f32]) -> f32;
+    /// Probability that each of these frames (of `FRAME` samples) contains speech.
+    fn speech_probs(&mut self, frames: &[f32]) -> Vec<f32>;
 }
 
-/// Silero (via whisper.cpp) over a sliding one-second window, so each frame is
-/// judged with some context.
+/// Silero (via whisper.cpp), which starts afresh each time it's run. So it hears the last
+/// `CONTEXT` of audio again before the new frames, and costs less per frame the more it's
+/// given at once.
 pub struct SileroVad {
     ctx: WhisperVadContext,
-    window: Vec<f32>,
+    before: Vec<f32>,
 }
+
+const CONTEXT: usize = VAD_CHUNK * 22; // 0.7 s
+/// Quieter than this is no sound at all: nothing playing, or a mic that's switched off.
+const NO_SOUND: f32 = 1.5 / 32768.0;
 
 impl SileroVad {
     pub fn new(model: &Path) -> Result<Self> {
@@ -96,23 +101,24 @@ impl SileroVad {
         params.set_use_gpu(false);
         let ctx = WhisperVadContext::new(&model.to_string_lossy(), params)
             .map_err(|e| anyhow::anyhow!("loading VAD model: {e:?}"))?;
-        Ok(Self { ctx, window: vec![] })
+        Ok(Self { ctx, before: vec![] })
     }
 }
 
 impl Vad for SileroVad {
-    fn speech_prob(&mut self, frame: &[f32]) -> f32 {
-        self.window.extend_from_slice(frame);
-        let keep = RATE as usize;
-        if self.window.len() > keep {
-            self.window.drain(..self.window.len() - keep);
-        }
-        if self.ctx.detect_speech(&self.window).is_err() {
-            return 0.0;
-        }
-        let probs = self.ctx.probabilities();
-        let n = (frame.len() / 512).max(1).min(probs.len());
-        probs[probs.len() - n..].iter().copied().fold(0.0, f32::max)
+    fn speech_probs(&mut self, frames: &[f32]) -> Vec<f32> {
+        let n = frames.len() / FRAME;
+        let start = self.before.len();
+        self.before.extend_from_slice(frames);
+        let silent = frames.iter().all(|s| s.abs() < NO_SOUND);
+        let probs = if silent || self.ctx.detect_speech(&self.before).is_err() {
+            vec![0.0; n]
+        } else {
+            self.ctx.probabilities()[start / VAD_CHUNK..].chunks(FRAME / VAD_CHUNK)
+                .map(|p| p.iter().copied().fold(0.0, f32::max)).collect()
+        };
+        self.before.drain(..self.before.len().saturating_sub(CONTEXT));
+        probs
     }
 }
 
@@ -128,14 +134,16 @@ impl EnergyVad {
 }
 
 impl Vad for EnergyVad {
-    fn speech_prob(&mut self, frame: &[f32]) -> f32 {
-        let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt() + 1e-9;
-        let floor = *self.floor.get_or_insert(rms);
-        let speech = rms > (floor * 3.0).max(0.006);
-        if !speech && rms < floor * 4.0 {
-            self.floor = Some(0.95 * floor + 0.05 * rms);
-        }
-        if speech { 1.0 } else { 0.0 }
+    fn speech_probs(&mut self, frames: &[f32]) -> Vec<f32> {
+        frames.chunks(FRAME).map(|frame| {
+            let rms = (frame.iter().map(|x| x * x).sum::<f32>() / frame.len() as f32).sqrt() + 1e-9;
+            let floor = *self.floor.get_or_insert(rms);
+            let speech = rms > (floor * 3.0).max(0.006);
+            if !speech && rms < floor * 4.0 {
+                self.floor = Some(0.95 * floor + 0.05 * rms);
+            }
+            if speech { 1.0 } else { 0.0 }
+        }).collect()
     }
 }
 
@@ -159,39 +167,71 @@ pub const FRAME_SEC: f64 = FRAME as f64 / RATE as f64;
 const PRE_ROLL_FRAMES: usize = 3; // keep ~300 ms before speech starts
 const END_SILENCE_FRAMES: usize = 6; // ~600 ms of non-speech ends an utterance
 const MIN_SPEECH_FRAMES: usize = 3; // ignore blips shorter than ~300 ms
+// Frames judged at a time. More is cheaper, but it's noticed later that an utterance ended.
+pub const LIVE_BATCH: usize = 3; // up to ~200 ms later
+pub const SAVED_BATCH: usize = 50; // a recording can wait
 const SPEECH_START: f32 = 0.5;
 const SPEECH_KEEP: f32 = 0.35;
+
+/// When something was said (in seconds), and its audio.
+pub type Utterance = (f64, Vec<f32>);
 
 /// Cuts a stream of audio frames into utterances using voice activity detection.
 pub struct Segmenter {
     vad: Box<dyn Vad>,
+    batch: usize,
+    /// Frames not judged yet.
+    waiting: Vec<f32>,
+    /// Where the audio so far ends.
+    end: f64,
     max_frames: usize,
     seg: Vec<f32>,
     pre: Vec<(f64, Vec<f32>)>,
     seg_start: f64,
     speech_frames: usize,
     silence: usize,
-    next_offset: Option<f64>,
 }
 
 impl Segmenter {
-    /// `max_secs`: force a cut after this long even if nobody pauses.
-    pub fn new(max_secs: f64) -> Self {
-        Self { vad: make_vad(), max_frames: (max_secs / FRAME_SEC) as usize, seg: vec![], pre: vec![],
-               seg_start: 0.0, speech_frames: 0, silence: 0, next_offset: None }
+    /// `max_secs`: force a cut after this long even if nobody pauses. `batch`: how many frames
+    /// to judge at a time.
+    pub fn new(max_secs: f64, batch: usize) -> Self {
+        Self::with_vad(make_vad(), max_secs, batch)
     }
 
-    /// Feed one frame of `FRAME` samples starting at `offset` seconds. Returns a finished
-    /// utterance (start offset, audio) when one ends.
-    pub fn push(&mut self, offset: f64, frame: &[f32]) -> Option<(f64, Vec<f32>)> {
+    fn with_vad(vad: Box<dyn Vad>, max_secs: f64, batch: usize) -> Self {
+        Self { vad, batch, waiting: vec![], end: 0.0, max_frames: (max_secs / FRAME_SEC) as usize, seg: vec![],
+               pre: vec![], seg_start: 0.0, speech_frames: 0, silence: 0 }
+    }
+
+    /// Feed one frame of `FRAME` samples starting at `offset` seconds. Returns the utterances
+    /// that turn out to have ended.
+    pub fn push(&mut self, offset: f64, frame: &[f32]) -> Vec<Utterance> {
         // A jump in time (muted, or a gap between recordings) ends whatever was being said.
-        let mut done = None;
-        if self.next_offset.is_some_and(|n| (offset - n).abs() > FRAME_SEC / 2.0) {
+        let mut done = vec![];
+        if (offset - self.end).abs() > FRAME_SEC / 2.0 {
             done = self.finish();
             self.pre.clear();
         }
-        self.next_offset = Some(offset + FRAME_SEC);
-        let p = self.vad.speech_prob(frame);
+        self.end = offset + FRAME_SEC;
+        self.waiting.extend_from_slice(frame);
+        if self.waiting.len() >= self.batch * FRAME {
+            done.extend(self.judge());
+        }
+        done
+    }
+
+    /// Goes through the waiting frames.
+    fn judge(&mut self) -> Vec<Utterance> {
+        let frames = std::mem::take(&mut self.waiting);
+        let start = self.end - frames.len() as f64 / RATE as f64;
+        let probs = self.vad.speech_probs(&frames);
+        frames.chunks(FRAME).zip(probs).enumerate()
+            .filter_map(|(i, (frame, p))| self.add(start + i as f64 * FRAME_SEC, frame, p))
+            .collect()
+    }
+
+    fn add(&mut self, offset: f64, frame: &[f32], p: f32) -> Option<Utterance> {
         if !self.seg.is_empty() {
             self.seg.extend_from_slice(frame);
             if p > SPEECH_KEEP {
@@ -201,7 +241,7 @@ impl Segmenter {
                 self.silence += 1;
             }
             if self.silence >= END_SILENCE_FRAMES || self.seg.len() >= self.max_frames * FRAME {
-                return self.finish().or(done);
+                return self.cut();
             }
         } else if p > SPEECH_START {
             self.seg_start = self.pre.first().map(|(o, _)| *o).unwrap_or(offset);
@@ -215,11 +255,16 @@ impl Segmenter {
                 self.pre.remove(0);
             }
         }
-        done
+        None
     }
 
-    /// End of the stream: whatever is being said now.
-    pub fn finish(&mut self) -> Option<(f64, Vec<f32>)> {
+    /// End of the stream: what's left, up to whatever is being said now.
+    pub fn finish(&mut self) -> Vec<Utterance> {
+        self.judge().into_iter().chain(self.cut()).collect()
+    }
+
+    /// Ends the utterance, if it's long enough to be one.
+    fn cut(&mut self) -> Option<Utterance> {
         let seg = std::mem::take(&mut self.seg);
         let ok = !seg.is_empty() && self.speech_frames >= MIN_SPEECH_FRAMES;
         self.speech_frames = 0;
@@ -433,4 +478,42 @@ pub fn vocabulary_prompt(per_meeting: &str) -> String {
     }
     let vocab: String = terms.join(", ").chars().take(600).collect();
     if vocab.is_empty() { String::new() } else { format!("Names and terms: {vocab}.") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Loud is speech.
+    struct Loud;
+
+    impl Vad for Loud {
+        fn speech_probs(&mut self, frames: &[f32]) -> Vec<f32> {
+            frames.chunks(FRAME).map(|f| f[0]).collect()
+        }
+    }
+
+    #[test]
+    fn judging_several_frames_at_a_time_cuts_the_same_utterances() {
+        // (frames, loudness, seconds missing before them)
+        let parts = [(5, 0.0, 0.0), (20, 1.0, 0.0), (9, 0.0, 0.0), (2, 1.0, 0.0), (11, 0.0, 0.0),
+                     (70, 1.0, 0.0), (4, 1.0, 30.0), (7, 0.0, 0.0), (8, 1.0, 0.0)];
+        let cut = |batch: usize| {
+            let mut seg = Segmenter::with_vad(Box::new(Loud), 5.0, batch);
+            let (mut at, mut out) = (0.0, vec![]);
+            for (frames, loud, gap) in parts {
+                at += gap;
+                for _ in 0..frames {
+                    out.extend(seg.push(at, &[loud; FRAME]));
+                    at += FRAME_SEC;
+                }
+            }
+            out.extend(seg.finish());
+            out.iter().map(|(o, a)| ((o * 1000.0).round() as usize, a.len() / FRAME)).collect::<Vec<_>>()
+        };
+        let one = cut(1);
+        assert_eq!(one.len(), 5, "{one:?}");
+        assert_eq!(cut(LIVE_BATCH), one);
+        assert_eq!(cut(SAVED_BATCH), one);
+    }
 }

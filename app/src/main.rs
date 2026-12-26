@@ -23,6 +23,7 @@ mod finalize;
 #[cfg(feature = "gui")]
 mod gui;
 mod ops;
+mod priority;
 mod server;
 mod speakers;
 mod speech;
@@ -144,14 +145,14 @@ fn serve(args: &[String]) -> i32 {
     rt.spawn(server::serve_on(listener, engine.clone()));
     let done = std::sync::Arc::new(tokio::sync::Notify::new());
     if !testing {
-        cli::refresh_installed();
+        let service_changed = cli::refresh_installed();
         // After an upgrade (`mise up`, which `omarchy update` runs), exit once nothing is
         // being recorded or finished, and systemd starts the new version.
         let (e, done) = (engine.clone(), done.clone());
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(60));
-            if cli::upgraded() && !busy(&e, store::latest_meeting_id().as_deref()) {
-                log::info!("a new version is installed; restarting into it");
+            if (service_changed || cli::upgraded()) && !busy(&e, store::latest_meeting_id().as_deref()) {
+                log::info!("restarting into {}", if cli::upgraded() { "the new version" } else { "the updated systemd service" });
                 done.notify_one();
                 return;
             }

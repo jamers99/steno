@@ -31,13 +31,15 @@ use crate::audio::{self, Device, Devices, Kind, RATE};
 use crate::diarize::{self, Diarizer, Span};
 use crate::echo;
 use crate::finalize;
+use crate::priority;
 use crate::speakers::{self, Tracker};
-use crate::speech::{self, FRAME, FRAME_SEC, Segmenter, Transcriber};
+use crate::speech::{self, FRAME, FRAME_SEC, LIVE_BATCH, Segmenter, Transcriber};
 use crate::store::{self, Line};
 
 pub const MAX_SEGMENT_SECS: f64 = 20.0; // force a cut every 20 s
 const CALL_POLL: Duration = Duration::from_secs(3);
-const DEFAULT_MODEL_IDLE_MINUTES: f64 = 15.0;
+/// Short, as loading it again takes under a second, and it holds over 1 GB of (GPU) memory.
+const DEFAULT_MODEL_IDLE_MINUTES: f64 = 2.0;
 pub const MARK_TAGS: &[&str] = &["action", "decision", "important"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -301,7 +303,7 @@ impl Engine {
             finalizing: Mutex::new(None),
         });
         let e = engine.clone();
-        std::thread::Builder::new().name("transcriber".into()).spawn(move || e.worker(rx, trx)).unwrap();
+        priority::spawn("transcriber", move || e.worker(rx, trx));
         if preload {
             let _ = engine.live.send(Msg::Warm);
         }
@@ -551,7 +553,7 @@ impl Engine {
     /// Compresses the audio, then queues the after-meeting pass.
     fn after_meeting(self: &Arc<Self>, id: &str) {
         let (e, id) = (self.clone(), id.to_string());
-        std::thread::spawn(move || {
+        priority::spawn("compress", move || {
             if let Err(err) = archive::compress(&id) {
                 log::error!("{id}: compressing audio failed: {err:#}");
             }
@@ -573,7 +575,7 @@ impl Engine {
             if matches!(status.as_str(), "recording" | "recovering" | "interrupted") {
                 let (e, id) = (self.clone(), id.clone());
                 self.recovering.lock().push(id.clone());
-                std::thread::spawn(move || {
+                priority::spawn("recover", move || {
                     let lines = e.recover_one(&id).unwrap_or_else(|err| {
                         log::error!("{id}: recovery failed: {err:#}");
                         store::update_meta(&id, json!({ "status": "stopped", "interrupted": true,
@@ -672,7 +674,7 @@ impl Engine {
     fn run_source(&self, input: &Input, base_offset: f64, meeting: &str, stop: &AtomicBool) -> Result<()> {
         let source = input.name();
         let mut writer = AudioWriter::new(meeting, &source, base_offset);
-        let mut seg = Segmenter::new(MAX_SEGMENT_SECS);
+        let mut seg = Segmenter::new(MAX_SEGMENT_SECS, LIVE_BATCH);
 
         let mut reader: Box<dyn FnMut(&mut [f32]) -> Result<bool>> = match input {
             Input::File(_, path) => {
@@ -701,20 +703,26 @@ impl Engine {
 
         let mut frame = vec![0f32; FRAME];
         let mut frame_idx = 0usize;
+        let mut result = Ok(());
         while !stop.load(Ordering::SeqCst) {
-            if !reader(&mut frame)? {
-                break;
+            match reader(&mut frame) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(e) => {
+                    result = Err(e); // what was heard until then still counts
+                    break;
+                }
             }
             writer.write(&frame);
-            if let Some((offset, audio)) = seg.push(base_offset + frame_idx as f64 * FRAME_SEC, &frame) {
+            for (offset, audio) in seg.push(base_offset + frame_idx as f64 * FRAME_SEC, &frame) {
                 self.enqueue(meeting, &source, offset, audio);
             }
             frame_idx += 1;
         }
-        if let Some((offset, audio)) = seg.finish() {
+        for (offset, audio) in seg.finish() {
             self.enqueue(meeting, &source, offset, audio);
         }
-        Ok(())
+        result
     }
 
     fn test_source_done(self: &Arc<Self>, meeting: &str) {
@@ -878,6 +886,7 @@ impl Engine {
                         log::info!("unloading models after {:.0} idle minutes", idle.as_secs_f64() / 60.0);
                         models.transcriber = None;
                         models.diarizer = None;
+                        priority::release_memory();
                         self.set_model(|s| {
                             s.status = "unloaded".into();
                             s.progress = None;

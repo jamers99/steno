@@ -63,10 +63,9 @@ pub fn enabled() -> bool {
     store::env_on("SPEAKERS")
 }
 
-/// CPU threads for a speaker model: a few, since transcription (and the call) need theirs.
-pub fn threads() -> i32 {
-    std::thread::available_parallelism().map(|n| (n.get() / 4).clamp(1, 4) as i32).unwrap_or(2)
-}
+/// CPU threads for a speaker model. With more, they mostly busy-wait for each other: 4 threads
+/// took over 5 times the CPU time of one, to get through 5 minutes of audio in 7 s instead of 12.
+pub const THREADS: i32 = 1;
 
 // ---------------------------------------------------------------- embeddings
 
@@ -74,7 +73,7 @@ pub fn threads() -> i32 {
 pub fn embedding_config(file: &str) -> Result<sherpa_onnx::SpeakerEmbeddingExtractorConfig> {
     Ok(sherpa_onnx::SpeakerEmbeddingExtractorConfig {
         model: Some(crate::speech::ensure_model(file, &|_, _| {})?.to_string_lossy().into_owned()),
-        num_threads: threads(),
+        num_threads: THREADS,
         ..Default::default()
     })
 }

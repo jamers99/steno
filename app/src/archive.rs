@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::audio::{self, RATE};
-use crate::speech::{FRAME, Segmenter};
+use crate::speech::{FRAME, SAVED_BATCH, Segmenter};
 use crate::store;
 
 const CHUNK_SECS: f64 = 60.0;
@@ -134,19 +134,14 @@ pub fn duration(id: &str, source: &str) -> f64 {
 /// Cuts a saved source into utterances from `from` seconds on, as live recording does.
 pub fn utterances(id: &str, source: &str, from: f64, max_secs: f64,
                   mut f: impl FnMut(f64, Vec<f32>) -> Result<()>) -> Result<()> {
-    let mut seg = Segmenter::new(max_secs);
-    let mut err = None;
-    stream(id, source, from, FRAME, |offset, frame| match seg.push(offset, frame).map(|(o, a)| f(o, a)) {
-        Some(Err(e)) => {
-            err = Some(e);
-            false
-        }
-        _ => true,
+    let mut seg = Segmenter::new(max_secs, SAVED_BATCH);
+    let mut result = Ok(());
+    stream(id, source, from, FRAME, |offset, frame| {
+        result = seg.push(offset, frame).into_iter().try_for_each(|(o, a)| f(o, a));
+        result.is_ok()
     })?;
-    if let Some(e) = err {
-        return Err(e);
-    }
-    seg.finish().map_or(Ok(()), |(o, a)| f(o, a))
+    result?;
+    seg.finish().into_iter().try_for_each(|(o, a)| f(o, a))
 }
 
 /// Feeds a source's audio from `from` seconds on, in blocks of `block` samples, to

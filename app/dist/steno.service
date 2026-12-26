@@ -6,6 +6,9 @@ After=pipewire.service pipewire-pulse.service
 Wants=pipewire-pulse.service
 
 [Service]
+# When the CPU is busy, your other apps get most of it. Transcribing then takes longer;
+# recording doesn't suffer.
+Slice=background.slice
 ExecStart=@BIN@ serve
 # always: it also exits cleanly to restart into a newly installed version.
 Restart=always

@@ -13,7 +13,7 @@
 //!
 //! The words are transcribed on the transcription thread between live utterances, so a
 //! meeting that starts meanwhile doesn't wait for them. Speakers are worked out on a thread
-//! of their own (on a few CPU cores), as that takes minutes at a time. `STENO_FINAL_PASS=off` turns it off.
+//! of their own, as that takes minutes at a time. `STENO_FINAL_PASS=off` turns it off.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +26,7 @@ use crate::archive;
 use crate::diarize::{self, Span};
 use crate::echo;
 use crate::engine::{self, Engine, Models, Progress};
+use crate::priority;
 use crate::speakers::{self, Tracker};
 use crate::speech;
 use crate::store::{self, Line};
@@ -62,7 +63,7 @@ pub fn queue(engine: &Arc<Engine>, id: &str) {
     }
     store::update_meta(id, json!({ "final": { "status": "queued", "tries": tries } }));
     let (e, id) = (engine.clone(), id.to_string());
-    std::thread::spawn(move || {
+    priority::spawn("after-meeting", move || {
         if again {
             std::thread::sleep(WAIT_TO_RETRY);
         }

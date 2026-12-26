@@ -217,6 +217,15 @@ fn write_widget() -> Result<bool> {
     Ok(changed)
 }
 
+/// The systemd service. True if it changed.
+fn write_unit() -> Result<bool> {
+    let changed = write_if_changed(&unit_path(), UNIT.replace("@BIN@", &bin_link().display().to_string()).as_bytes())?;
+    if changed {
+        sh("systemctl", &["--user", "daemon-reload"])?;
+    }
+    Ok(changed)
+}
+
 /// The app launcher's entry and its icon. True if either changed.
 fn write_launcher() -> Result<bool> {
     // The icon first, so it's there when the launcher notices the entry.
@@ -224,21 +233,25 @@ fn write_launcher() -> Result<bool> {
 }
 
 /// At service start: bring what `steno install` set up to this version (after an upgrade).
-pub fn refresh_installed() {
+/// True if the systemd service changed, which takes a restart to apply.
+pub fn refresh_installed() -> bool {
+    if upgraded() {
+        return false; // this isn't the installed one, but e.g. a build that's being tried out
+    }
+    let report = |what: &str, changed: Result<bool>| match changed {
+        Ok(true) => { log::info!("updated the {what}"); true }
+        Ok(false) => false,
+        Err(e) => { log::warn!("can't update the {what}: {e:#}"); false }
+    };
+    let mut service = false;
     if unit_path().exists() {
-        match write_launcher() {
-            Ok(true) => log::info!("updated the app launcher entry"),
-            Ok(false) => {}
-            Err(e) => log::warn!("can't update the app launcher entry: {e:#}"),
-        }
+        service = report("systemd service", write_unit());
+        report("app launcher entry", write_launcher());
     }
     if widget_dir().join("manifest.json").exists() {
-        match write_widget() {
-            Ok(true) => log::info!("updated the bar widget"),
-            Ok(false) => {}
-            Err(e) => log::warn!("can't update the bar widget: {e:#}"),
-        }
+        report("bar widget", write_widget());
     }
+    service
 }
 
 /// True once `~/.local/bin/steno` points at a different binary than this one, as after
@@ -255,9 +268,7 @@ pub fn install() -> Result<()> {
     link(&exe, &bin_link())?;
     println!("✓ {} → {}", bin_link().display(), exe.display());
 
-    let unit = UNIT.replace("@BIN@", &bin_link().display().to_string());
-    std::fs::create_dir_all(unit_path().parent().unwrap())?;
-    std::fs::write(unit_path(), unit)?;
+    write_unit()?;
     sh("systemctl", &["--user", "daemon-reload"])?;
     sh("systemctl", &["--user", "enable", "steno"])?;
     sh("systemctl", &["--user", "restart", "steno"])?;

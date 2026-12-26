@@ -69,7 +69,7 @@ impl Diarizer {
             segmentation: OfflineSpeakerSegmentationModelConfig {
                 // Each 10 s window starts a quarter of a window after the last.
                 pyannote: OfflineSpeakerSegmentationPyannoteModelConfig { model: Some(segmentation), window_shift_ratio: 0.25 },
-                num_threads: speakers::threads(),
+                num_threads: speakers::THREADS,
                 ..Default::default()
             },
             embedding: speakers::embedding_config(SPLIT_MODEL)?,
