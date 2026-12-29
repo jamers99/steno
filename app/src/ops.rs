@@ -17,6 +17,7 @@ use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use crate::cleanup::{self, Status};
 use crate::engine::{Engine, MARK_TAGS, Mode, Snapshot};
 use crate::speakers;
 use crate::store::{self, Line, PageQuery};
@@ -118,6 +119,11 @@ pub fn all() -> &'static [Op] {
             "Find lines in a meeting transcript containing all words of the query (case-insensitive)."),
         op!("meetings", Some("list_meetings"), None, ListArgs, list_meetings,
             "List recent recorded meetings, newest first."),
+        op!("clean-up", Some("clean_up_transcript"), Some("meeting"), MeetingArg, clean_up,
+            "Clean up a finished meeting's transcript: transcribe the saved audio again, more \
+             carefully, and work out who spoke when from the whole recording. It runs in the \
+             background and can take several minutes, and the live transcript is usually good \
+             enough, so only when the user asks."),
         op!("speakers", Some("list_speakers"), None, MeetingArg, list_speakers,
             "Who spoke in a meeting: each speaker label (S1, S2..., or a recognized name), how much \
              they said, and a sample line, plus the voices saved for recognizing people."),
@@ -135,7 +141,7 @@ pub fn all() -> &'static [Op] {
             "Create or update a recurring meeting (series): names and terms that come up, and the \
              people who usually attend. start_meeting with series uses them."),
         op!("lines", None, None, LinesArgs, lines,
-            "The live transcript's lines, as data (for UIs)."),
+            "A transcript's lines, as data (for UIs)."),
     ])
 }
 
@@ -203,7 +209,7 @@ pub struct ReadArgs {
     /// At most this many lines.
     #[serde(default)]
     pub limit: Option<usize>,
-    /// Read the live transcript even when the improved one (made after the meeting) is ready.
+    /// Read the live transcript even if there's a cleaned-up one.
     #[serde(default)]
     pub live: Option<bool>,
 }
@@ -321,8 +327,12 @@ pub fn status_line(s: &Snapshot) -> String {
     if !s.recovering.is_empty() {
         extra += &format!(" Recovering interrupted meeting {}.", s.recovering.join(", "));
     }
-    if let Some(f) = &s.finalizing {
-        extra += &format!(" Improving the transcript of {} ({}%).", f.meeting, (f.progress * 100.0) as u32);
+    if let Some(c) = &s.cleanup {
+        if c.status == Status::Busy {
+            extra += &format!(" Cleaning up the transcript of {} ({}%).", c.meeting, c.percent);
+        } else if let Some(e) = &c.error {
+            extra += &format!(" Cleaning up the transcript of {} failed: {e}.", c.meeting);
+        }
     }
     let Some(id) = s.meeting_id.clone() else {
         let last = store::latest_meeting_id().map(|l| {
@@ -407,9 +417,6 @@ fn stop(engine: &Arc<Engine>, _: NoArgs, caller: Caller) -> Result<Output> {
     let Some((id, minutes, lines)) = engine.stop() else { bail!("No meeting is being recorded.") };
     let mut text = format!("Stopped after {minutes} min. The transcript ({lines} lines) is saved in {}.",
                            store::meeting_dir(&id).display());
-    if crate::finalize::enabled() {
-        text += " An improved transcript is being made in the background; read_transcript uses it once it's ready.";
-    }
     if caller == Caller::Claude {
         let unseen = store::take_new_lines(&id, "mcp");
         if !unseen.is_empty() {
@@ -475,17 +482,17 @@ people can share one, and short replies can land on the wrong one. Go by the wor
 
 fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Output> {
     let id = pick_meeting(engine, a.meeting)?;
-    let (lines, improved) = if a.live == Some(true) { (store::read_lines(&id), false) } else { store::best_lines(&id) };
+    let (lines, cleaned_up) = if a.live == Some(true) { (store::read_lines(&id), false) } else { store::best_lines(&id) };
     if lines.is_empty() {
         return Ok(Output::text(format!("The transcript of '{}' is empty so far.", title_of(&id))));
     }
     let q = PageQuery { last_minutes: a.last_minutes, from_minute: a.from_minute, to_minute: a.to_minute,
                         offset: a.offset, limit: a.limit, max_chars: MAX_CHARS };
     let page = store::page(&lines, &store::speaker_names(&id), &q);
-    let kind = if improved {
-        "the improved transcript made after the meeting"
-    } else if engine.snapshot().finalizing.is_some_and(|f| f.meeting == id) {
-        "the live transcript (an improved one is being made)"
+    let kind = if cleaned_up {
+        "the cleaned-up transcript"
+    } else if cleanup::state(&id).is_ok_and(|c| c.status == Status::Busy) {
+        "the live transcript (it's still being cleaned up)"
     } else {
         "the live transcript"
     };
@@ -502,7 +509,7 @@ fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Outpu
         text += &format!("\n(More: call read_transcript again with offset={next} and the same window.)");
     }
     Ok(Output::with(text, json!({ "meeting": id, "first": page.first, "shown": page.shown, "total": page.total,
-                                  "next": page.next, "improved": improved })))
+                                  "next": page.next, "cleaned_up": cleaned_up })))
 }
 
 fn search(engine: &Arc<Engine>, a: SearchArgs, _: Caller) -> Result<Output> {
@@ -537,14 +544,29 @@ fn list_meetings(_: &Arc<Engine>, a: ListArgs, _: Caller) -> Result<Output> {
         if meta.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
             flags.push("interrupted".into());
         }
-        if meta.get("final").and_then(|f| f["status"].as_str()) == Some("done") {
-            flags.push("improved transcript".into());
+        if cleanup::is_done(&meta) {
+            flags.push("cleaned up".into());
+        } else if cleanup::is_failed(&meta) {
+            flags.push("clean-up failed".into());
         }
         data.push(json!({ "id": id, "title": s("title"), "mode": s("mode"), "status": s("status"), "lines": lines,
                           "started_at": s("started_at"), "series": s("series") }));
         format!("{id} — {} ({}, {lines} lines)", title_of(id), flags.into_iter().filter(|f| !f.is_empty()).collect::<Vec<_>>().join(", "))
     }).collect::<Vec<_>>().join("\n");
     Ok(Output::with(text, json!(data)))
+}
+
+fn clean_up(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Output> {
+    let id = pick_meeting(engine, a.meeting)?;
+    let title = title_of(&id);
+    let before = cleanup::start(engine, &id)?;
+    let text = match before.status {
+        Status::Done => format!("The transcript of '{title}' has already been cleaned up."),
+        Status::Busy => format!("The transcript of '{title}' is already being cleaned up ({}%).", before.percent),
+        Status::Available => format!("Cleaning up the transcript of '{title}' in the background. The live one stays in use \
+            until that's done, which can take several minutes for a long meeting."),
+    };
+    Ok(Output::with(text, json!(cleanup::state(&id)?)))
 }
 
 fn list_speakers(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Output> {
@@ -694,7 +716,7 @@ fn lines(engine: &Arc<Engine>, a: LinesArgs, _: Caller) -> Result<Output> {
         Err(_) => return Ok(Output::with("", json!({ "meeting": null, "lines": [] }))),
     };
     let names = store::speaker_names(&id);
-    let all = store::read_lines(&id);
+    let (all, _) = store::best_lines(&id);
     let shown = &all[all.len().saturating_sub(a.last.unwrap_or(all.len()))..];
     let rows: Vec<Value> = shown.iter().map(|l| json!({
         "offset": l.offset, "clock": l.clock, "src": l.src, "speaker": l.speaker,

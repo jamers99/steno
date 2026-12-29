@@ -5,7 +5,7 @@
 //! ```text
 //! meetings/<id>/meta.json              title, mode, started/stopped, status, stats
 //! meetings/<id>/transcript.jsonl       one utterance (or marker) per line, written as it's heard
-//! meetings/<id>/transcript.final.jsonl the improved transcript made after the meeting
+//! meetings/<id>/transcript.final.jsonl the cleaned-up transcript, if the user asked for one
 //! meetings/<id>/speakers.json          {"S2": "Beth"}  names given to this meeting's speakers
 //! meetings/<id>/audio/                 the recorded audio (see archive.rs)
 //! meetings/<id>/cursors/<s>.json       {"line": N}  lines already handed to each Claude session
@@ -186,7 +186,7 @@ pub fn append_to(path: &Path, line: &Line) {
     }
 }
 
-fn read_jsonl(path: &Path) -> Vec<Line> {
+pub fn read_jsonl(path: &Path) -> Vec<Line> {
     let Ok(text) = fs::read_to_string(path) else {
         return vec![];
     };
@@ -247,20 +247,17 @@ pub fn lines_as_heard(id: &str) -> Vec<Line> {
     read_jsonl(&meeting_dir(id).join("transcript.jsonl"))
 }
 
-pub fn final_path(id: &str) -> PathBuf {
-    meeting_dir(id).join("transcript.final.jsonl")
+pub fn has_lines(id: &str) -> bool {
+    fs::metadata(meeting_dir(id).join("transcript.jsonl")).is_ok_and(|m| m.len() > 0)
 }
 
-/// The best transcript available: the improved one once the after-meeting pass has
-/// finished, else the live one. The bool says whether it's the improved one.
+/// The best transcript available: the cleaned-up one if there is one, else the live one. The
+/// bool says whether it's cleaned up.
 pub fn best_lines(id: &str) -> (Vec<Line>, bool) {
-    if get_meta(id).get("final").and_then(|f| f["status"].as_str()) == Some("done") {
-        let lines = read_jsonl(&final_path(id));
-        if !lines.is_empty() {
-            return (just_me(lines, &speaker_names(id)), true);
-        }
+    match crate::cleanup::lines(id) {
+        Some(lines) => (just_me(lines, &speaker_names(id)), true),
+        None => (read_lines(id), false),
     }
-    (read_lines(id), false)
 }
 
 // ---------- speakers ----------

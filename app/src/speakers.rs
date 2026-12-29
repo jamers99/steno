@@ -6,7 +6,7 @@
 //! are labelled as they're transcribed: "Beth" for a saved voice, else "S1", "S2"... (or
 //! "Remote S1" for the far side of a call). When two labels turn out to be the same person,
 //! they're shown as one (`shown_as`), and someone alone on the mic in a call is shown as "Me".
-//! After the meeting, diarize.rs works it out again from the whole recording.
+//! Cleaning up a transcript works it out again from the whole recording (cleanup/people.rs).
 //!
 //! Naming a speaker ("S2 is Beth") is stored per meeting in `speakers.json`, never by
 //! rewriting the transcript. Saving their voice keeps the voiceprint so they're recognized
@@ -342,7 +342,7 @@ impl Tracker {
         key
     }
 
-    /// Puts in the people found after the meeting. Live labels they don't use are kept, as
+    /// Puts in the people found by cleaning up. Live labels they don't use are kept, as
     /// the live transcript still has them.
     pub fn replace(&mut self, people: Vec<Cluster>) {
         self.clusters.retain(|c| people.iter().all(|p| p.key != c.key));

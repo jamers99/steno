@@ -3,7 +3,7 @@
 
 For every folder with an audio.wav, it runs `steno serve --test-input room=audio.wav` in a
 scratch data folder (sharing your downloaded models), then compares the live and the
-after-meeting transcripts with reference.rttm:
+cleaned-up transcripts with reference.rttm:
 
   speakers  how many labels it used (vs. how many people the reference has)
   accuracy  share of speech time labelled with the right person, after matching each label
@@ -70,6 +70,7 @@ def run(folder, binary, keep):
     home = Path(tempfile.mkdtemp(prefix="steno-eval-"))
     (home / "models").symlink_to(MODELS)
     env = dict(os.environ, STENO_HOME=str(home), STENO_PORT="47950", STENO_TEST_SPEED="4",
+               STENO_TEST_CLEAN_UP="1",
                RUST_LOG="warn")
     try:
         # It prints the live transcript as it was shown when the meeting stopped.
@@ -94,7 +95,7 @@ def main():
 
     folders = [Path(f).resolve() for f in a.folders] or sorted(d for d in AUDIO.iterdir() if d.is_dir())
     failed = False
-    print(f"{'recording':20} {'people':>6}  {'live: labels  accuracy':>24}  {'after: labels  accuracy':>24}")
+    print(f"{'recording':20} {'people':>6}  {'live: labels  accuracy':>24}  {'clean: labels  accuracy':>24}")
     for folder in folders:
         if not (folder / "audio.wav").exists():
             print(f"{folder.name:20} skipped (no audio.wav; see app/tests/audio/README.md)")
@@ -109,7 +110,7 @@ def main():
         cols = "  ".join(f"{n:>13}  {acc:>8.0%}" for acc, n in results)
         print(f"{folder.name:20} {people:>6}  {cols}  {'ok' if ok else 'MISSED'}")
         if a.verbose or not ok:
-            for name, hyp in (("live", live), ("after", final)):
+            for name, hyp in (("live", live), ("cleaned up", final)):
                 print(f"  -- {name}")
                 for s, e, who, text in hyp:
                     print(f"  {s:6.1f} {e - s:5.1f} {who:6} {text[:90]}")

@@ -34,7 +34,7 @@ then check it works with `steno status`.
 ## Use
 
 - **Claude Code:** `/steno:start` (or `/steno:start room STP board`), then ask questions as the meeting goes. `/steno:stop` ends it and offers a recap.
-- **Omarchy bar:** click the pen for the live transcript, controls, markers (action item, decision, important) and names. Middle-click mutes, right-click quits.
+- **Omarchy bar:** click the pen for the live transcript, controls, markers (action item, decision, important) and names. Middle-click mutes. Right-click to clean up the last transcript, or to quit.
 - **Quit and start:** quitting stops the service and takes the pen off the bar. Open **Steno Live** from the app launcher to start it again; it also starts when you log in.
 - **CLI:** `steno help`.
 
@@ -42,7 +42,9 @@ then check it works with `steno status`.
 
 **Which mic.** On a call, Steno records the mic and speaker the call uses, and follows along when you change them there. Otherwise it records the system's default input. (On Windows, it's always the default ones.) The panel in the bar and `steno status` say which mic that is. For a meeting in a room, a conference mic isn't necessarily picked when you plug it in: choose it as the input once, and the system remembers. Voices are easier to tell apart the closer the mic is to them.
 
-**Nothing is lost.** Audio and transcript are saved as they're heard, in `~/.local/share/steno/`. If the battery dies or the computer restarts, the meeting is picked up from the saved audio. When a meeting stops, the audio is transcribed again, more carefully, and who spoke when is worked out from the whole recording. Audio is deleted after 30 days; transcripts are kept.
+**Nothing is lost.** Audio and transcript are saved as they're heard, in `~/.local/share/steno/`. If the battery dies or the computer restarts, the meeting is picked up from the saved audio. Audio is deleted after 30 days; transcripts are kept.
+
+**Cleaning up a transcript.** The live transcript is ready the moment a meeting stops, and is usually good enough. When you want a better one, choose **Clean up transcript** in the bar's right-click menu (on Windows, the tray menu), ask Claude to, or run `steno clean-up`. The audio is transcribed again, more carefully, and who spoke when is worked out from the whole recording. That can take several minutes, and works as long as the audio is kept.
 
 **Tell people you're transcribing.** Some places, including Pennsylvania, require everyone's consent.
 

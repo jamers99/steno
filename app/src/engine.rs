@@ -28,9 +28,9 @@ use serde_json::json;
 
 use crate::archive::{self, AudioWriter};
 use crate::audio::{self, Device, Devices, Kind, RATE};
+use crate::cleanup;
 use crate::diarize::{self, Diarizer, Span};
 use crate::echo;
-use crate::finalize;
 use crate::priority;
 use crate::speakers::{self, Tracker};
 use crate::speech::{self, FRAME, FRAME_SEC, LIVE_BATCH, Segmenter, Transcriber};
@@ -78,12 +78,6 @@ pub struct Stats {
     pub failed: usize,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct Progress {
-    pub meeting: String,
-    pub progress: f32,
-}
-
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Snapshot {
     pub version: &'static str,
@@ -110,8 +104,8 @@ pub struct Snapshot {
     pub error: Option<String>,
     /// Meetings whose leftover audio is being transcribed after a crash.
     pub recovering: Vec<String>,
-    /// The after-meeting pass that improves a transcript, while it runs.
-    pub finalizing: Option<Progress>,
+    /// The clean-up that's running, or whether the most recent meeting can be cleaned up.
+    pub cleanup: Option<cleanup::State>,
     /// The most recent meeting, if it was cut short by a crash and can be continued.
     pub resumable: Option<String>,
 }
@@ -223,8 +217,8 @@ impl Models {
     }
 }
 
-/// Work for the transcription thread that isn't live audio (recovery, the after-meeting
-/// pass). Live audio always goes first.
+/// Work for the transcription thread that isn't live audio (recovery, cleaning
+/// up). Live audio always goes first.
 pub type Task = Box<dyn FnOnce(&Engine, &mut Models) + Send>;
 
 enum Msg {
@@ -242,7 +236,6 @@ pub struct Engine {
     pending: AtomicUsize,
     listeners: Mutex<Vec<Listener>>,
     recovering: Mutex<Vec<String>>,
-    pub(crate) finalizing: Mutex<Option<Progress>>,
 }
 
 pub fn clock_at(started: DateTime<Local>, offset: f64) -> String {
@@ -300,7 +293,6 @@ impl Engine {
             pending: AtomicUsize::new(0),
             listeners: Mutex::new(vec![]),
             recovering: Mutex::new(vec![]),
-            finalizing: Mutex::new(None),
         });
         let e = engine.clone();
         priority::spawn("transcriber", move || e.worker(rx, trx));
@@ -327,7 +319,6 @@ impl Engine {
             (model.status.clone(), model.progress, model.error.clone(), model.device.clone(), model.name.clone())
         };
         let recovering = self.recovering.lock().clone();
-        let finalizing = self.finalizing.lock().clone();
         let m = self.meeting.lock();
         let mut s = Snapshot {
             version: crate::VERSION,
@@ -339,7 +330,6 @@ impl Engine {
             model: name,
             pending: self.pending.load(Ordering::Relaxed),
             recovering,
-            finalizing,
             ..Default::default()
         };
         match m.as_ref() {
@@ -358,9 +348,12 @@ impl Engine {
                 s.lines = m.lines;
                 s.stats = m.stats.clone();
                 s.error = m.error.clone();
+                s.cleanup = cleanup::running();
             }
             None => {
-                s.resumable = store::latest_meeting_id().filter(|id| {
+                let latest = store::latest_meeting_id();
+                s.cleanup = cleanup::current(latest.as_deref());
+                s.resumable = latest.filter(|id| {
                     store::get_meta(id).get("interrupted").and_then(|v| v.as_bool()) == Some(true)
                         && !s.recovering.contains(id)
                 });
@@ -402,15 +395,14 @@ impl Engine {
                 id = store::latest_meeting_id().ok_or_else(|| anyhow::anyhow!("There's no meeting to continue."))?;
                 anyhow::ensure!(!self.recovering.lock().contains(&id),
                                 "'{id}' is still being recovered; try again in a minute.");
-                anyhow::ensure!(self.finalizing.lock().as_ref().is_none_or(|f| f.meeting != id),
-                                "'{id}' is still being improved after the meeting; try again in a minute.");
+                cleanup::discard(&id)?;
                 let meta = store::get_meta(&id);
                 // Earlier audio goes back to chunks, so the whole meeting ends up in one file.
                 archive::uncompress(&id)?;
                 let t = store::meta_str(&meta, "title");
                 let v = store::meta_str(&meta, "vocabulary");
                 let mode = Mode::parse(&store::meta_str(&meta, "mode")).unwrap_or(mode);
-                store::update_meta(&id, json!({ "status": "recording", "interrupted": false, "final": null,
+                store::update_meta(&id, json!({ "status": "recording", "interrupted": false,
                                                 "resumed_at": Local::now().to_rfc3339() }));
                 (started_at(&meta), t, v, mode)
             } else {
@@ -524,8 +516,8 @@ impl Engine {
         Ok(line)
     }
 
-    /// Stop recording and wait for in-flight speech to be transcribed. Then, in the
-    /// background, the audio is compressed and the after-meeting pass improves the transcript.
+    /// Stop recording and wait for in-flight speech to be transcribed. The audio is then
+    /// compressed in the background.
     pub fn stop(self: &Arc<Self>) -> Option<(String, u64, usize)> {
         let sources = {
             let mut slot = self.meeting.lock();
@@ -546,19 +538,8 @@ impl Engine {
         let minutes = (stopped - m.started).num_minutes().max(0) as u64;
         self.emit(Event::Stopped { id: m.id.clone(), lines });
         self.emit(Event::State);
-        self.after_meeting(&m.id);
+        compress(&m.id);
         Some((m.id, minutes, lines))
-    }
-
-    /// Compresses the audio, then queues the after-meeting pass.
-    fn after_meeting(self: &Arc<Self>, id: &str) {
-        let (e, id) = (self.clone(), id.to_string());
-        priority::spawn("compress", move || {
-            if let Err(err) = archive::compress(&id) {
-                log::error!("{id}: compressing audio failed: {err:#}");
-            }
-            finalize::queue(&e, &id);
-        });
     }
 
     // --- recovery
@@ -569,8 +550,11 @@ impl Engine {
         for id in store::list_meeting_ids() {
             let meta = store::get_meta(&id);
             let status = store::meta_str(&meta, "status");
-            if status == "stopped" && (finalize::was_cut_short(&meta) || archive::uncompressed(&id)) {
-                self.after_meeting(&id);
+            if status == "stopped" {
+                if archive::uncompressed(&id) {
+                    compress(&id);
+                }
+                cleanup::resume(self, &id);
             }
             if matches!(status.as_str(), "recording" | "recovering" | "interrupted") {
                 let (e, id) = (self.clone(), id.clone());
@@ -586,7 +570,7 @@ impl Engine {
                     let title = store::meta_str(&store::get_meta(&id), "title");
                     e.emit(Event::Recovered { id: id.clone(), title, lines });
                     e.emit(Event::State);
-                    e.after_meeting(&id);
+                    compress(&id);
                 });
             }
         }
@@ -880,7 +864,7 @@ impl Engine {
                     models.last_used = Some(Instant::now());
                 }
                 None => {
-                    let busy = self.meeting.lock().is_some() || !tasks.is_empty() || self.finalizing.lock().is_some();
+                    let busy = self.meeting.lock().is_some() || !tasks.is_empty() || cleanup::running().is_some();
                     let stale = models.last_used.is_none_or(|t| t.elapsed() >= idle);
                     if (models.transcriber.is_some() || models.diarizer.is_some()) && !busy && stale {
                         log::info!("unloading models after {:.0} idle minutes", idle.as_secs_f64() / 60.0);
@@ -995,6 +979,12 @@ impl Engine {
             self.emit(Event::Line(line));
         }
     }
+}
+
+/// Compresses a finished meeting's audio in the background.
+fn compress(id: &str) {
+    let id = id.to_string();
+    priority::spawn("compress", move || archive::compress(&id));
 }
 
 fn stop_sources(sources: Vec<SourceHandle>) {
