@@ -41,8 +41,8 @@ pub fn start(engine: Arc<Engine>) -> impl Fn() + Send + Sync + 'static {
                     last = text;
                 }
             }
-            // Progress (model download, improving a transcript) changes without events.
-            let busy = s.finalizing.is_some() || !s.recovering.is_empty()
+            // Progress (model download, cleaning up a transcript) changes without events.
+            let busy = s.cleanup.as_ref().is_some_and(|c| c.under_way()) || !s.recovering.is_empty()
                 || s.model_loading();
             let wait = if busy { Duration::from_secs(1) } else { Duration::from_secs(3600) };
             match rx.recv_timeout(wait) {

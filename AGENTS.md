@@ -14,6 +14,7 @@ The README covers what it is and how to use it. This file covers what isn't obvi
 - `app/src/ops.rs` is the one table of operations. Each becomes an MCP tool, a `steno <name>` command and `POST /api/op/<name>`. Add features there, not in the server or CLI.
 - The bar widget (`ui/omarchy/jamers99.steno/`), the skills (`app/skills/`) and the systemd unit (`app/dist/`) are compiled into the binary. Edit them in the repo and reinstall; copies in `~/.config` get overwritten.
 - `plugin/` is the Claude Code plugin: only the hooks. Claude Code installs it from this repo, separately from releases.
+- `app/src/cleanup/` is everything about cleaning up a transcript, which only happens when the user asks. The rest of the app only starts it and asks how it's going; keep it that way.
 
 ## Don't touch real meetings
 
@@ -25,7 +26,7 @@ STENO_HOME=/tmp/steno-test STENO_PORT=47900 STENO_TEST_SPEED=4 \
   app/target/release/steno serve --test-input room=file.wav    # 16 kHz mono WAV
 ```
 
-Point the CLI at it with the same `STENO_HOME` and `STENO_PORT`. `STENO_TEST_KEEP_RUNNING=1` keeps it running after the file ends (to test crash recovery), and `STENO_TEST_RESUME=1` continues the last meeting.
+Point the CLI at it with the same `STENO_HOME` and `STENO_PORT`. `STENO_TEST_KEEP_RUNNING=1` keeps it running after the file ends (to test crash recovery), `STENO_TEST_RESUME=1` continues the last meeting, and `STENO_TEST_CLEAN_UP=1` cleans up the transcript before it exits.
 
 ## Releases
 

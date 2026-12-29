@@ -16,6 +16,7 @@ use tauri_plugin_notification::NotificationExt;
 
 use serde_json::{Value, json};
 
+use crate::cleanup::{self, Status};
 use crate::engine::{Engine, Event, Mode, Snapshot};
 use crate::ops::{self, Caller};
 use crate::store::Line;
@@ -26,6 +27,7 @@ struct Tray {
     status: MenuItem<Wry>,
     start_stop: MenuItem<Wry>,
     mute: MenuItem<Wry>,
+    clean_up: MenuItem<Wry>,
     last: Mutex<String>,
 }
 
@@ -119,11 +121,12 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
     let status = MenuItem::with_id(app, "status", "Not recording", false, None::<&str>)?;
     let start_stop = MenuItem::with_id(app, "start_stop", "Start listening", true, None::<&str>)?;
     let mute = MenuItem::with_id(app, "mute", "Mute", false, None::<&str>)?;
+    let clean_up = MenuItem::with_id(app, "clean_up", "Clean up transcript", false, None::<&str>)?;
     let show = MenuItem::with_id(app, "show", "Show window", true, None::<&str>)?;
     let quit_item = MenuItem::with_id(app, "quit", "Quit Steno Live", true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&status, &sep, &start_stop, &mute, &show, &sep2, &quit_item])?;
+    let menu = Menu::with_items(app, &[&status, &sep, &start_stop, &mute, &clean_up, &show, &sep2, &quit_item])?;
     let engine = engine.clone();
     let icon = TrayIconBuilder::with_id("main")
         .icon(dot_icon([120, 120, 120], false))
@@ -133,6 +136,7 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
         .on_menu_event(move |app, ev| match ev.id().as_ref() {
             "start_stop" => run_op(&engine, if engine.meeting_id().is_some() { "stop" } else { "start" }),
             "mute" => run_op(&engine, "toggle-mute"),
+            "clean_up" => run_op(&engine, "clean-up"),
             "show" => show_window(app),
             "quit" => quit(app),
             _ => {}
@@ -143,15 +147,29 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
             }
         })
         .build(app)?;
-    Ok(Tray { icon, status, start_stop, mute, last: Mutex::new(String::new()) })
+    Ok(Tray { icon, status, start_stop, mute, clean_up, last: Mutex::new(String::new()) })
+}
+
+/// The menu item for cleaning up the last meeting's transcript: its text, and whether it
+/// can be clicked.
+fn describe_cleanup(c: Option<&cleanup::State>) -> (String, bool) {
+    match c {
+        Some(c) if c.under_way() => (format!("Cleaning up the transcript… {}%", (c.progress * 100.0) as u32), false),
+        Some(c) if c.status == Status::Done => ("Transcript is cleaned up".into(), false),
+        c => ("Clean up transcript".into(), c.is_some()),
+    }
 }
 
 fn update_tray(tray: &Tray, s: &Snapshot) {
     let (text, rgb, bar) = describe(s);
-    if *tray.last.lock() == text {
+    let (cleanup, can_clean_up) = describe_cleanup(s.cleanup.as_ref());
+    let now = format!("{text}\n{cleanup}\n{can_clean_up}");
+    if *tray.last.lock() == now {
         return;
     }
-    *tray.last.lock() = text.clone();
+    *tray.last.lock() = now;
+    let _ = tray.clean_up.set_text(&cleanup);
+    let _ = tray.clean_up.set_enabled(can_clean_up);
     let _ = tray.icon.set_icon(Some(dot_icon(rgb, bar)));
     let _ = tray.icon.set_tooltip(Some(format!("Steno Live — {text}")));
     let _ = tray.status.set_text(&text);

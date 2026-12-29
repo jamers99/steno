@@ -1,5 +1,5 @@
 //! The meeting's audio, kept so nothing is lost if the app crashes, and so the transcript
-//! can be improved after the meeting.
+//! can be cleaned up after the meeting.
 //!
 //! While recording, each source (mic, speaker output) is written as raw 16 kHz mono 16-bit
 //! PCM to `audio/<source>/<offset ms>.pcm`, a new file every minute. Raw PCM has no header
@@ -12,6 +12,7 @@ use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use parking_lot::Mutex;
 
 use crate::audio::{self, RATE};
 use crate::speech::{FRAME, SAVED_BATCH, Segmenter};
@@ -269,8 +270,11 @@ pub fn uncompressed(id: &str) -> bool {
     sources(id).iter().any(|s| !flac_path(id, s).exists() && !chunks(id, s).is_empty())
 }
 
-/// Turns each source's chunks into one FLAC file and removes the chunks.
+/// Turns each source's chunks into one FLAC file and removes the chunks. If that's already
+/// being done, waits for it.
 pub fn compress(id: &str) -> Result<()> {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _one = ONE_AT_A_TIME.lock();
     use flacenc::component::BitRepr;
     use flacenc::error::Verify;
     for source in sources(id) {

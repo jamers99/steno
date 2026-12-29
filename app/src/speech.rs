@@ -39,7 +39,7 @@ fn model_url(file: &str) -> String {
 /// Path to a model file, downloading it first if needed. `progress(done, total)` is
 /// called as it downloads.
 pub fn ensure_model(file: &str, progress: &dyn Fn(u64, Option<u64>)) -> Result<PathBuf> {
-    // The live and after-meeting passes may want the same one.
+    // Live transcription and cleaning up may want the same one.
     static ONE_AT_A_TIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _one = ONE_AT_A_TIME.lock();
     let path = store::models_dir().join(file);

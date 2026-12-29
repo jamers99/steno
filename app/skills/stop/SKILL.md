@@ -11,10 +11,10 @@ argument-hint: "[what you want afterwards, e.g. action items]"
 3. Offer, in one short line, to write up a recap with decisions and action items.
    If the user said what they want (`$ARGUMENTS`, e.g. "and give me action items"), do it now.
 4. For a recap, read the whole transcript with `read_transcript`, following its "More:" hint
-   until you've read every page. An improved transcript is made in the background after the
-   meeting; `read_transcript` says which one it returned, and if the improved one isn't ready
-   yet the live one is fine. The improved one works out who spoke from the whole meeting, so
-   its speaker labels are better than the live ones, but they're still guesses.
+   until you've read every page. The live transcript is complete and good enough, so write
+   the recap from it right away. `clean_up_transcript` makes a better one (the words, and who
+   said them), but it can take several minutes: use it only if the user asks, and don't wait
+   for it. Either way, speaker labels are guesses.
    Write decisions, action items with owners where stated, and open questions. Give an item
    an owner only when the words make it clear ("I'll take that", said in answer to "Beth,
    can you..."), not from the speaker label alone; otherwise leave the owner open and ask.

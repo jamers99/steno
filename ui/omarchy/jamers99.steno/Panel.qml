@@ -8,7 +8,8 @@ import "Model.js" as Model
 
 // Steno Live in the bar: a pen nib (red while recording; an amber crossed-out mic when
 // muted) with the elapsed time, and a card with the live transcript and controls. Right-click
-// to quit: the service stops, and the widget is gone until Steno Live is opened again.
+// to clean up the last transcript, or to quit: the service stops, and the widget is gone until
+// Steno Live is opened again.
 //
 // It watches the state file the service rewrites whenever something changes, so an
 // idle widget runs no timers or processes. Commands go through the `steno` CLI, always
@@ -32,6 +33,8 @@ BarWidget {
   property var svc: null
   readonly property string phase: Model.phase(svc)
   readonly property bool live: phase === "recording" || phase === "muted"
+  // The clean-up that's running, else that of the last meeting.
+  readonly property var cleanup: Model.cleanup(svc)
   property double nowMs: Date.now()
 
   property bool popupOpen: false
@@ -84,8 +87,9 @@ BarWidget {
     if (v === null) return // caught mid-write; the next change event reads it again
     var before = svc ? svc.lines : -1
     var meetingBefore = svc ? svc.meeting_id : null
+    var cleanupBefore = cleanup.status
     svc = v
-    if (popupOpen && (v.lines !== before || v.meeting_id !== meetingBefore)) refreshLines()
+    if (popupOpen && (v.lines !== before || v.meeting_id !== meetingBefore || cleanup.status !== cleanupBefore)) refreshLines()
   }
 
   // Ticks only while a meeting is live, for the elapsed time.
@@ -208,16 +212,34 @@ BarWidget {
     owner: root
     open: root.menuOpen
     padding: Style.spacing.sm
-    contentWidth: menu.fittedContentWidth(quitRow.contentWidth + menu.verticalContentInset)
-    contentHeight: menu.fittedContentHeight(quitRow.height)
+    contentWidth: menu.fittedContentWidth(Math.max(cleanUpRow.visible ? cleanUpRow.contentWidth : 0, quitRow.contentWidth)
+                                          + menu.verticalContentInset)
+    contentHeight: menu.fittedContentHeight(menuRows.implicitHeight)
 
-    PopupMenuRow {
-      id: quitRow
-      text: root.live ? strings.t("action.stopAndQuit") : strings.t("action.quit")
-      onTriggered: {
-        root.close()
-        // The service finishes the last words of a meeting before it exits.
-        Quickshell.execDetached(["systemctl", "--user", "stop", "steno"])
+    Column {
+      id: menuRows
+      width: parent.width
+
+      PopupMenuRow {
+        id: cleanUpRow
+        readonly property bool busy: root.cleanup.status === "busy"
+        visible: busy || root.cleanup.status === "available" || root.cleanup.status === "failed"
+        enabled: !busy
+        opacity: busy ? 0.6 : 1
+        text: busy ? strings.t("cleanup.busy").arg(Commons.I18n.formatNumber(root.cleanup.percent)) : strings.t("action.cleanUp")
+        onTriggered: {
+          root.close()
+          root.run(["clean-up", "meeting=" + root.cleanup.meeting])
+        }
+      }
+      PopupMenuRow {
+        id: quitRow
+        text: root.live ? strings.t("action.stopAndQuit") : strings.t("action.quit")
+        onTriggered: {
+          root.close()
+          // The service finishes the last words of a meeting before it exits.
+          Quickshell.execDetached(["systemctl", "--user", "stop", "steno"])
+        }
       }
     }
   }
@@ -302,7 +324,11 @@ BarWidget {
         width: parent.width
         color: root.dimText
         text: {
-          if (!root.live) return root.shownMeeting !== "" ? strings.t("lastMeeting") : strings.t("status.idle")
+          if (!root.live && root.shownMeeting === "") return strings.t("status.idle")
+          if (!root.live) {
+            var cleaned = root.cleanup.status === "done" && root.cleanup.meeting === root.shownMeeting
+            return strings.t("lastMeeting") + (cleaned ? " · " + strings.t("cleanup.done") : "")
+          }
           var parts = [root.phase === "muted" ? strings.t("status.muted")
                        : strings.t("status.recording") + " " + Model.elapsed(root.svc.started_at, root.nowMs)]
           if (root.svc.in_call) parts.push(root.svc.call_app ? strings.t("mode.callWith").arg(Model.clip(root.svc.call_app, 30)) : strings.t("mode.call"))
@@ -321,7 +347,7 @@ BarWidget {
         text: visible ? "\u{F036C} " + Model.clip(root.svc.mic, 60) : "" // md-microphone
       }
 
-      // Model, recovery and after-meeting progress, and errors.
+      // Model, recovery and clean-up progress, and errors.
       Label {
         width: parent.width
         visible: text !== ""
@@ -335,7 +361,8 @@ BarWidget {
           if (s.model_status === "downloading") return strings.t("model.downloading").arg(Commons.I18n.formatNumber(Math.round((s.model_progress || 0) * 100)))
           if (s.model_status === "loading" && root.live) return strings.t("model.loading")
           if (s.recovering && s.recovering.length > 0) return strings.t("recovering")
-          if (s.finalizing) return strings.t("finalizing").arg(Commons.I18n.formatNumber(Math.round((s.finalizing.progress || 0) * 100)))
+          if (root.cleanup.status === "busy") return strings.t("cleanup.busy").arg(Commons.I18n.formatNumber(root.cleanup.percent))
+          if (root.cleanup.status === "failed") return strings.t("cleanup.failed").arg(root.cleanup.error)
           return ""
         }
       }

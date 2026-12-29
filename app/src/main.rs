@@ -15,11 +15,11 @@
 
 mod archive;
 mod audio;
+mod cleanup;
 mod cli;
 mod diarize;
 mod echo;
 mod engine;
-mod finalize;
 #[cfg(feature = "gui")]
 mod gui;
 mod ops;
@@ -89,14 +89,13 @@ fn default_action() -> i32 {
 }
 
 /// Recording, recovering, or still finishing a meeting (`id`: compressing its audio or
-/// waiting for the after-meeting pass).
+/// cleaning it up).
 fn busy(engine: &Engine, id: Option<&str>) -> bool {
     let s = engine.snapshot();
     let finishing = id.is_some_and(|id| {
-        let queued = store::get_meta(id).get("final").and_then(|f| f["status"].as_str()) == Some("queued");
-        queued || archive::uncompressed(id)
+        archive::uncompressed(id) || cleanup::state(id).is_ok_and(|c| c.under_way())
     });
-    s.status != "idle" || s.finalizing.is_some() || !s.recovering.is_empty() || finishing
+    s.status != "idle" || cleanup::running().is_some() || !s.recovering.is_empty() || finishing
 }
 
 fn serve(args: &[String]) -> i32 {
@@ -167,12 +166,17 @@ fn serve(args: &[String]) -> i32 {
                 return 1;
             }
         };
-        // Exit once the test meeting is over and its audio and transcript are finished.
+        // Exit once the test meeting is over and its audio is finished, and with
+        // STENO_TEST_CLEAN_UP=1, once its transcript is cleaned up.
         if store::env("TEST_KEEP_RUNNING").is_none() {
             let (e, done) = (engine.clone(), done.clone());
+            let mut clean_up = store::env("TEST_CLEAN_UP").is_some();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(500));
                 if !busy(&e, Some(&id)) {
+                    if std::mem::take(&mut clean_up) && cleanup::start(&e, &id).is_ok() {
+                        continue;
+                    }
                     done.notify_one();
                     return;
                 }
@@ -199,7 +203,7 @@ fn serve(args: &[String]) -> i32 {
     log::info!("shutting down");
     engine.stop();
     state_file::remove();
-    // Exit at once, with no cleanup: the after-meeting pass may be running, and crashes when
+    // Exit at once, with no cleanup: a clean-up may be running, and crashes when
     // the speech libraries are torn down under it. The next start finishes it (`recover`).
     #[cfg(unix)]
     unsafe { libc::_exit(0) }

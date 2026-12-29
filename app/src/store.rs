@@ -5,7 +5,7 @@
 //! ```text
 //! meetings/<id>/meta.json              title, mode, started/stopped, status, stats
 //! meetings/<id>/transcript.jsonl       one utterance (or marker) per line, written as it's heard
-//! meetings/<id>/transcript.final.jsonl the improved transcript made after the meeting
+//! meetings/<id>/transcript.final.jsonl the cleaned-up transcript, if the user asked for one
 //! meetings/<id>/speakers.json          {"S2": "Beth"}  names given to this meeting's speakers
 //! meetings/<id>/audio/                 the recorded audio (see archive.rs)
 //! meetings/<id>/cursors/<s>.json       {"line": N}  lines already handed to each Claude session
@@ -251,8 +251,8 @@ pub fn final_path(id: &str) -> PathBuf {
     meeting_dir(id).join("transcript.final.jsonl")
 }
 
-/// The best transcript available: the improved one once the after-meeting pass has
-/// finished, else the live one. The bool says whether it's the improved one.
+/// The best transcript available: the cleaned-up one if there is one, else the live one. The
+/// bool says whether it's cleaned up.
 pub fn best_lines(id: &str) -> (Vec<Line>, bool) {
     if get_meta(id).get("final").and_then(|f| f["status"].as_str()) == Some("done") {
         let lines = read_jsonl(&final_path(id));
