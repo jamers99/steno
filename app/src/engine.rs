@@ -395,15 +395,14 @@ impl Engine {
                 id = store::latest_meeting_id().ok_or_else(|| anyhow::anyhow!("There's no meeting to continue."))?;
                 anyhow::ensure!(!self.recovering.lock().contains(&id),
                                 "'{id}' is still being recovered; try again in a minute.");
-                anyhow::ensure!(cleanup::running().is_none_or(|c| c.meeting != id),
-                                "The transcript of '{id}' is being cleaned up; try again once that's done.");
+                cleanup::discard(&id)?;
                 let meta = store::get_meta(&id);
                 // Earlier audio goes back to chunks, so the whole meeting ends up in one file.
                 archive::uncompress(&id)?;
                 let t = store::meta_str(&meta, "title");
                 let v = store::meta_str(&meta, "vocabulary");
                 let mode = Mode::parse(&store::meta_str(&meta, "mode")).unwrap_or(mode);
-                store::update_meta(&id, json!({ "status": "recording", "interrupted": false, "final": null,
+                store::update_meta(&id, json!({ "status": "recording", "interrupted": false,
                                                 "resumed_at": Local::now().to_rfc3339() }));
                 (started_at(&meta), t, v, mode)
             } else {
@@ -985,11 +984,7 @@ impl Engine {
 /// Compresses a finished meeting's audio in the background.
 fn compress(id: &str) {
     let id = id.to_string();
-    priority::spawn("compress", move || {
-        if let Err(err) = archive::compress(&id) {
-            log::error!("{id}: compressing audio failed: {err:#}");
-        }
-    });
+    priority::spawn("compress", move || archive::compress(&id));
 }
 
 fn stop_sources(sources: Vec<SourceHandle>) {

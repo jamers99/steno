@@ -327,14 +327,12 @@ pub fn status_line(s: &Snapshot) -> String {
     if !s.recovering.is_empty() {
         extra += &format!(" Recovering interrupted meeting {}.", s.recovering.join(", "));
     }
-    match &s.cleanup {
-        Some(c) if c.under_way() => {
-            extra += &format!(" Cleaning up the transcript of {} ({}%).", c.meeting, (c.progress * 100.0) as u32);
+    if let Some(c) = &s.cleanup {
+        if c.status == Status::Busy {
+            extra += &format!(" Cleaning up the transcript of {} ({}%).", c.meeting, c.percent);
+        } else if let Some(e) = &c.error {
+            extra += &format!(" Cleaning up the transcript of {} failed: {e}.", c.meeting);
         }
-        Some(c) if c.status == Status::Failed => {
-            extra += &format!(" Cleaning up the transcript of {} failed: {}.", c.meeting, c.error.as_deref().unwrap_or("unknown error"));
-        }
-        _ => {}
     }
     let Some(id) = s.meeting_id.clone() else {
         let last = store::latest_meeting_id().map(|l| {
@@ -493,7 +491,7 @@ fn read_transcript(engine: &Arc<Engine>, a: ReadArgs, _: Caller) -> Result<Outpu
     let page = store::page(&lines, &store::speaker_names(&id), &q);
     let kind = if cleaned_up {
         "the cleaned-up transcript"
-    } else if cleanup::state(&id).is_ok_and(|c| c.under_way()) {
+    } else if cleanup::state(&id).is_ok_and(|c| c.status == Status::Busy) {
         "the live transcript (it's still being cleaned up)"
     } else {
         "the live transcript"
@@ -546,7 +544,7 @@ fn list_meetings(_: &Arc<Engine>, a: ListArgs, _: Caller) -> Result<Output> {
         if meta.get("interrupted").and_then(|v| v.as_bool()) == Some(true) {
             flags.push("interrupted".into());
         }
-        if cleanup::state(id).is_ok_and(|c| c.status == Status::Done) {
+        if cleanup::is_done(&meta) {
             flags.push("cleaned up".into());
         }
         data.push(json!({ "id": id, "title": s("title"), "mode": s("mode"), "status": s("status"), "lines": lines,
@@ -559,16 +557,14 @@ fn list_meetings(_: &Arc<Engine>, a: ListArgs, _: Caller) -> Result<Output> {
 fn clean_up(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Output> {
     let id = pick_meeting(engine, a.meeting)?;
     let title = title_of(&id);
-    let before = cleanup::state(&id)?;
-    let now = cleanup::start(engine, &id)?;
+    let before = cleanup::start(engine, &id)?;
     let text = match before.status {
         Status::Done => format!("The transcript of '{title}' has already been cleaned up."),
-        Status::Queued | Status::Running => format!("The transcript of '{title}' is already being cleaned up ({}%).",
-                                                    (now.progress * 100.0) as u32),
-        Status::Available | Status::Failed => format!("Cleaning up the transcript of '{title}' in the background. The live \
-            one stays in use until that's done, which can take several minutes for a long meeting."),
+        Status::Busy => format!("The transcript of '{title}' is already being cleaned up ({}%).", before.percent),
+        Status::Available => format!("Cleaning up the transcript of '{title}' in the background. The live one stays in use \
+            until that's done, which can take several minutes for a long meeting."),
     };
-    Ok(Output::with(text, json!(now)))
+    Ok(Output::with(text, json!(cleanup::state(&id)?)))
 }
 
 fn list_speakers(engine: &Arc<Engine>, a: MeetingArg, _: Caller) -> Result<Output> {

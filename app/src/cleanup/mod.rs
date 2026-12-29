@@ -15,13 +15,12 @@
 //! meeting that starts meanwhile doesn't wait for them. Speakers are worked out on a thread
 //! of their own, as that takes minutes at a time.
 //!
-//! Everything about it is in this folder. The rest of Steno only asks how it's going
-//! (`state`, `current`), and starts it: the `clean-up` operation, or `resume` for one that
-//! was cut short.
+//! Everything about it is in this folder, including how it's kept on disk.
 
 mod echo;
 mod people;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,35 +47,28 @@ const WAIT_TO_RETRY: Duration = Duration::from_secs(120);
 const IN_FLIGHT: usize = 6;
 
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
-/// The meeting being cleaned up, and how far it is.
-static RUNNING: Mutex<Option<(String, f32)>> = Mutex::new(None);
+/// The meeting being cleaned up, and how far it is (in percent).
+static RUNNING: Mutex<Option<(String, u32)>> = Mutex::new(None);
 
 // ---------------------------------------------------------------- how it's going
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
-    /// It can be cleaned up.
+    /// It can be cleaned up (again, if there's an `error`).
     Available,
-    Queued,
-    Running,
+    /// Queued or running.
+    Busy,
     Done,
-    /// It can be tried again.
-    Failed,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct State {
     pub meeting: String,
     pub status: Status,
-    pub progress: f32,
+    pub percent: u32,
+    /// Why it failed the last time.
     pub error: Option<String>,
-}
-
-impl State {
-    pub fn under_way(&self) -> bool {
-        matches!(self.status, Status::Queued | Status::Running)
-    }
 }
 
 /// How a meeting's clean-up is going; an error says why it can't be cleaned up.
@@ -85,25 +77,32 @@ pub fn state(id: &str) -> Result<State> {
         return Ok(s);
     }
     let meta = store::get_meta(id);
-    let state = |status, error| Ok(State { meeting: id.into(), status, progress: 0.0, error });
-    let last = &meta.get("final").cloned().unwrap_or_default();
-    match last["status"].as_str() {
-        Some("queued") => return state(Status::Queued, None),
-        Some("done") => return state(Status::Done, None),
-        _ => {}
+    let error = meta.get("final").and_then(|f| f["error"].as_str()).map(String::from);
+    let state = |status| Ok(State { meeting: id.into(), status, percent: 0, error });
+    if is_queued(&meta) {
+        return state(Status::Busy);
+    }
+    if is_done(&meta) {
+        return state(Status::Done);
     }
     ensure!(store::meta_str(&meta, "status") == "stopped", "The meeting isn't over yet.");
     ensure!(!archive::sources(id).is_empty(), "The meeting's audio is gone, so its transcript can't be cleaned up.");
-    ensure!(!store::lines_as_heard(id).is_empty(), "The meeting's transcript is empty.");
-    match last["status"].as_str() {
-        Some("failed") => state(Status::Failed, last["error"].as_str().map(String::from)),
-        _ => state(Status::Available, None),
-    }
+    ensure!(store::has_lines(id), "The meeting's transcript is empty.");
+    state(Status::Available)
+}
+
+/// Whether it still has to run, or was running when Steno (or the computer) stopped.
+fn is_queued(meta: &Map<String, Value>) -> bool {
+    meta.get("final").is_some_and(|f| f["status"] == "queued")
+}
+
+pub fn is_done(meta: &Map<String, Value>) -> bool {
+    meta.get("final").is_some_and(|f| f["status"] == "done")
 }
 
 /// The clean-up that's running, if any.
 pub fn running() -> Option<State> {
-    RUNNING.lock().clone().map(|(meeting, progress)| State { meeting, status: Status::Running, progress, error: None })
+    RUNNING.lock().clone().map(|(meeting, percent)| State { meeting, status: Status::Busy, percent, error: None })
 }
 
 /// What UIs show: the clean-up that's running, else that of the `latest` meeting.
@@ -111,22 +110,33 @@ pub fn current(latest: Option<&str>) -> Option<State> {
     running().or_else(|| state(latest?).ok())
 }
 
+/// The cleaned-up transcript, if there is one.
+pub fn lines(id: &str) -> Option<Vec<Line>> {
+    is_done(&store::get_meta(id)).then(|| store::read_jsonl(&path(id))).filter(|l| !l.is_empty())
+}
+
+fn path(id: &str) -> PathBuf {
+    store::meeting_dir(id).join("transcript.final.jsonl")
+}
+
 // ---------------------------------------------------------------- starting it
 
 /// Starts cleaning up a meeting's transcript in the background (one meeting at a time),
-/// unless that's done or under way.
+/// unless that's done or under way. Returns how it was before.
 pub fn start(engine: &Arc<Engine>, id: &str) -> Result<State> {
-    let now = state(id)?;
-    if matches!(now.status, Status::Available | Status::Failed) {
+    let before = state(id)?;
+    if before.status == Status::Available {
         queue(engine, id, 0, Duration::ZERO);
-        return state(id);
     }
-    Ok(now)
+    Ok(before)
 }
 
-/// Whether it still has to run, or was running when Steno (or the computer) stopped.
-fn is_queued(meta: &Map<String, Value>) -> bool {
-    meta.get("final").is_some_and(|f| f["status"] == "queued")
+/// Forgets a meeting's clean-up, queued or done, as the meeting is being continued.
+pub fn discard(id: &str) -> Result<()> {
+    ensure!(running().is_none_or(|c| c.meeting != id),
+            "The transcript of '{id}' is being cleaned up; try again once that's done.");
+    store::update_meta(id, json!({ "final": null }));
+    Ok(())
 }
 
 /// Starts again if it was cut short.
@@ -152,12 +162,10 @@ fn queue(engine: &Arc<Engine>, id: &str, tries: u64, wait: Duration) {
             return; // the meeting was continued meanwhile
         }
         store::update_meta(&id, json!({ "final": { "status": "queued", "tries": tries + 1 } }));
-        *RUNNING.lock() = Some((id.clone(), 0.0));
+        *RUNNING.lock() = Some((id.clone(), 0));
         e.emit(engine::Event::State);
         // Right after a meeting, its audio may still be being compressed: this waits for it.
-        if let Err(err) = archive::compress(&id) {
-            log::error!("{id}: compressing audio failed: {err:#}");
-        }
+        archive::compress(&id);
         let started = std::time::Instant::now();
         match run(&e, &id) {
             Ok(n) => {
@@ -245,7 +253,7 @@ fn run(engine: &Arc<Engine>, id: &str) -> Result<usize> {
     lines.extend(live.iter().filter(|l| l.is_mark()).cloned());
     lines.sort_by(|a, b| a.offset.total_cmp(&b.offset));
 
-    let path = store::final_path(id);
+    let path = path(id);
     let tmp = path.with_extension("jsonl.tmp");
     let text: String = lines.iter().filter_map(|l| serde_json::to_string(l).ok()).map(|l| l + "\n").collect();
     std::fs::write(&tmp, text)?;
@@ -274,9 +282,9 @@ fn who_spoke(id: &str, source: &str, label: &str, live: &[Line], progress: &dyn 
 }
 
 fn set_progress(engine: &Engine, id: &str, p: f64) {
-    let p = (p as f32).clamp(0.0, 1.0);
-    let before = RUNNING.lock().replace((id.to_string(), p));
-    if before.is_none_or(|(_, b)| (p - b).abs() >= 0.01) {
+    let now = Some((id.to_string(), ((p * 100.0) as u32).min(100)));
+    let before = std::mem::replace(&mut *RUNNING.lock(), now.clone());
+    if before != now {
         engine.emit(engine::Event::State);
     }
 }
@@ -331,13 +339,16 @@ mod tests {
         assert_eq!(status(), Ok(Status::Available));
         assert_eq!(current(Some(id)).unwrap().status, Status::Available);
         store::update_meta(id, json!({ "final": { "status": "queued", "tries": 0 } }));
-        assert!(state(id).unwrap().under_way());
+        assert_eq!(status(), Ok(Status::Busy));
         store::update_meta(id, json!({ "final": { "status": "failed", "error": "no model" } }));
+        assert_eq!(status(), Ok(Status::Available));
         assert_eq!(state(id).unwrap().error.as_deref(), Some("no model"));
         // Done stays done once the audio is deleted.
         store::update_meta(id, json!({ "final": { "status": "done", "lines": 1 } }));
-        std::fs::remove_dir_all(store::meeting_dir(id).join("audio")).unwrap();
+        std::fs::remove_dir_all(archive::audio_dir(id)).unwrap();
         assert_eq!(status(), Ok(Status::Done));
+        discard(id).unwrap();
+        assert!(status().is_err());
         let _ = std::fs::remove_dir_all(store::meeting_dir(id));
     }
 }

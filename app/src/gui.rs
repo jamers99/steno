@@ -154,7 +154,7 @@ fn build_tray(app: &AppHandle, engine: &Arc<Engine>) -> tauri::Result<Tray> {
 /// can be clicked.
 fn describe_cleanup(c: Option<&cleanup::State>) -> (String, bool) {
     match c {
-        Some(c) if c.under_way() => (format!("Cleaning up the transcript… {}%", (c.progress * 100.0) as u32), false),
+        Some(c) if c.status == Status::Busy => (format!("Cleaning up the transcript… {}%", c.percent), false),
         Some(c) if c.status == Status::Done => ("Transcript is cleaned up".into(), false),
         c => ("Clean up transcript".into(), c.is_some()),
     }

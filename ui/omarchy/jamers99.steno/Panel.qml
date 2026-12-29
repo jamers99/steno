@@ -34,7 +34,9 @@ BarWidget {
   readonly property string phase: Model.phase(svc)
   readonly property bool live: phase === "recording" || phase === "muted"
   // The clean-up that's running, else that of the last meeting.
-  readonly property var cleanup: Model.cleanup(svc)
+  readonly property var cleanup: (svc && svc.cleanup) || ({})
+  readonly property bool cleaningUp: cleanup.status === "busy"
+  readonly property string cleanupProgress: strings.t("cleanup.busy").arg(Commons.I18n.formatNumber(cleanup.percent || 0))
   property double nowMs: Date.now()
 
   property bool popupOpen: false
@@ -222,11 +224,10 @@ BarWidget {
 
       PopupMenuRow {
         id: cleanUpRow
-        readonly property bool busy: root.cleanup.status === "busy"
-        visible: busy || root.cleanup.status === "available" || root.cleanup.status === "failed"
-        enabled: !busy
-        opacity: busy ? 0.6 : 1
-        text: busy ? strings.t("cleanup.busy").arg(Commons.I18n.formatNumber(root.cleanup.percent)) : strings.t("action.cleanUp")
+        visible: root.cleaningUp || root.cleanup.status === "available"
+        enabled: !root.cleaningUp
+        opacity: root.cleaningUp ? 0.6 : 1
+        text: root.cleaningUp ? root.cleanupProgress : strings.t("action.cleanUp")
         onTriggered: {
           root.close()
           root.run(["clean-up", "meeting=" + root.cleanup.meeting])
@@ -361,8 +362,8 @@ BarWidget {
           if (s.model_status === "downloading") return strings.t("model.downloading").arg(Commons.I18n.formatNumber(Math.round((s.model_progress || 0) * 100)))
           if (s.model_status === "loading" && root.live) return strings.t("model.loading")
           if (s.recovering && s.recovering.length > 0) return strings.t("recovering")
-          if (root.cleanup.status === "busy") return strings.t("cleanup.busy").arg(Commons.I18n.formatNumber(root.cleanup.percent))
-          if (root.cleanup.status === "failed") return strings.t("cleanup.failed").arg(root.cleanup.error)
+          if (root.cleaningUp) return root.cleanupProgress
+          if (root.cleanup.error) return strings.t("cleanup.failed").arg(Model.clip(root.cleanup.error, 200))
           return ""
         }
       }

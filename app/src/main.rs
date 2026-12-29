@@ -88,14 +88,11 @@ fn default_action() -> i32 {
     }
 }
 
-/// Recording, recovering, or still finishing a meeting (`id`: compressing its audio or
-/// cleaning it up).
-fn busy(engine: &Engine, id: Option<&str>) -> bool {
+/// Recording, recovering, cleaning up, or still compressing the audio of the `latest` meeting.
+fn busy(engine: &Engine, latest: Option<&str>) -> bool {
     let s = engine.snapshot();
-    let finishing = id.is_some_and(|id| {
-        archive::uncompressed(id) || cleanup::state(id).is_ok_and(|c| c.under_way())
-    });
-    s.status != "idle" || cleanup::running().is_some() || !s.recovering.is_empty() || finishing
+    s.status != "idle" || !s.recovering.is_empty() || s.cleanup.is_some_and(|c| c.status == cleanup::Status::Busy)
+        || latest.is_some_and(archive::uncompressed)
 }
 
 fn serve(args: &[String]) -> i32 {
@@ -170,16 +167,18 @@ fn serve(args: &[String]) -> i32 {
         // STENO_TEST_CLEAN_UP=1, once its transcript is cleaned up.
         if store::env("TEST_KEEP_RUNNING").is_none() {
             let (e, done) = (engine.clone(), done.clone());
-            let mut clean_up = store::env("TEST_CLEAN_UP").is_some();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                if !busy(&e, Some(&id)) {
-                    if std::mem::take(&mut clean_up) && cleanup::start(&e, &id).is_ok() {
-                        continue;
+            std::thread::spawn(move || {
+                let wait = || loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if !busy(&e, Some(&id)) {
+                        break;
                     }
-                    done.notify_one();
-                    return;
+                };
+                wait();
+                if store::env("TEST_CLEAN_UP").is_some() && cleanup::start(&e, &id).is_ok() {
+                    wait();
                 }
+                done.notify_one();
             });
         }
     }

@@ -35,19 +35,6 @@ function phase(state) {
   return (s === "recording" || s === "muted") ? s : "idle"
 }
 
-// Cleaning up a transcript: { meeting, status, percent, error } from the state's `cleanup`.
-// `status`: "available" | "busy" | "done" | "failed", or "" when there's nothing to clean up.
-function cleanup(state) {
-  var c = (state && state.cleanup) || {}
-  var known = { available: "available", queued: "busy", running: "busy", done: "done", failed: "failed" }
-  return {
-    meeting: String(c.meeting || ""),
-    status: known[c.status] || "",
-    percent: Math.round((Number(c.progress) || 0) * 100),
-    error: clip(c.error, 200)
-  }
-}
-
 function clip(text, max) {
   var t = String(text === undefined || text === null ? "" : text)
   return t.length > max ? t.slice(0, max - 1) + "…" : t
