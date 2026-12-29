@@ -249,6 +249,9 @@ pub fn run(background: bool) {
                              if title.is_empty() { "Untitled" } else { title })),
             });
 
+            // The menu starts out as if there were no last meeting.
+            update_tray(&handle.state::<Tray>(), &engine.snapshot());
+
             let (e, h) = (engine.clone(), handle.clone());
             tauri::async_runtime::spawn(async move {
                 if let Err(err) = server::serve(e).await {

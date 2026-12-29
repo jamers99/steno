@@ -110,6 +110,10 @@ pub fn current(latest: Option<&str>) -> Option<State> {
     running().or_else(|| state(latest?).ok())
 }
 
+pub fn is_failed(meta: &Map<String, Value>) -> bool {
+    meta.get("final").is_some_and(|f| f["status"] == "failed")
+}
+
 /// The cleaned-up transcript, if there is one.
 pub fn lines(id: &str) -> Option<Vec<Line>> {
     is_done(&store::get_meta(id)).then(|| store::read_jsonl(&path(id))).filter(|l| !l.is_empty())
@@ -191,6 +195,8 @@ const LINE_SECS: f64 = 15.0;
 const LINE_GAP: f64 = 1.5;
 
 fn run(engine: &Arc<Engine>, id: &str) -> Result<usize> {
+    // It may have been deleted since, if this was cut short.
+    ensure!(!archive::sources(id).is_empty(), "the audio is gone");
     let meta = store::get_meta(id);
     let started = engine::started_at(&meta);
     let vocab = speech::vocabulary_prompt(&store::meta_str(&meta, "vocabulary"));
@@ -347,6 +353,7 @@ mod tests {
         store::update_meta(id, json!({ "final": { "status": "done", "lines": 1 } }));
         std::fs::remove_dir_all(archive::audio_dir(id)).unwrap();
         assert_eq!(status(), Ok(Status::Done));
+        assert!(run(&Engine::new(false), id).unwrap_err().to_string().contains("audio is gone"));
         discard(id).unwrap();
         assert!(status().is_err());
         let _ = std::fs::remove_dir_all(store::meeting_dir(id));

@@ -546,6 +546,8 @@ fn list_meetings(_: &Arc<Engine>, a: ListArgs, _: Caller) -> Result<Output> {
         }
         if cleanup::is_done(&meta) {
             flags.push("cleaned up".into());
+        } else if cleanup::is_failed(&meta) {
+            flags.push("clean-up failed".into());
         }
         data.push(json!({ "id": id, "title": s("title"), "mode": s("mode"), "status": s("status"), "lines": lines,
                           "started_at": s("started_at"), "series": s("series") }));
